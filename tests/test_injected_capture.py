@@ -274,3 +274,17 @@ def test_dict_style_messages_are_supported(tmp_path):
     asyncio.run(plugin.on_request(make_event(), req))
     rows = midflight_rows(plugin)
     assert len(rows) == 1 and rows[0]["content"] == "dict 形态"
+
+
+def test_multiline_message_uses_full_archive_text(tmp_path):
+    """多行消息：注入块只有第一行带官方行头，正文要用归档补全，不能被截断。"""
+    plugin = build_plugin(tmp_path)
+    full = "第一行\n第二行\n第三行"
+    plugin.ctx.message_history = FakeHistory(
+        {(SID, "9014"): record(ts=time.time(), text=full)})
+    plugin.ctx.message_history.records[(SID, "9014")].chain = MessageChain([Text(full)])
+    body = LINE.format(mid="9014", text="第一行")
+    asyncio.run(plugin.on_request(make_event(), req_with(body)))
+    rows = midflight_rows(plugin)
+    assert len(rows) == 1
+    assert rows[0]["content"] == full, rows[0]["content"]

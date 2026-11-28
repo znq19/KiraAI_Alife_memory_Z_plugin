@@ -341,6 +341,27 @@ def chain_text(chain):
         return ""
 
 
+def _prefer_full_text(formatted, archived):
+    """优先用归档原文补全被"按行截断/按长度截断"的正文。
+
+    注入块是按行拼的：一条多行消息只有第一行带官方行头，解析结果会被截成
+    第一行；midflight 的 max_length 还会追加"…"。归档 chain 是完整原文，
+    只要它确实以（去掉省略号的）解析文本开头，就用归档补全；
+    否则（例如归档只有媒体占位、而格式化文本含图片描述）保留格式化文本。
+    """
+    formatted = str(formatted or "").strip()
+    archived = str(archived or "").strip()
+    if not archived:
+        return formatted
+    if not formatted:
+        return archived
+    base = formatted[:-1].strip() if formatted.endswith("…") else formatted
+    norm = lambda value: " ".join(value.split())
+    if len(archived) > len(formatted) and norm(archived).startswith(norm(base)):
+        return archived
+    return formatted
+
+
 def with_adapter(uid, adapter):
     """`789` → `qq:789`。与 speaker_id_of() / user_ids() 同一套写法。"""
     uid = str(uid or "").strip()
@@ -4547,9 +4568,7 @@ class AlifeMemoryPlugin(BasePlugin):
             getattr(record, "sender_id", "") or parsed.get("speaker_id"), adapter)
         content = str(parsed.get("content") or "")
         archived = chain_text(getattr(record, "chain", None))
-        # 注入正文可能被 max_length 截断；归档是原文，截断时优先用归档。
-        if archived and (not content or (content.endswith("…") and len(archived) > len(content))):
-            content = archived
+        content = _prefer_full_text(content, archived)
         if not content:
             return False
 
