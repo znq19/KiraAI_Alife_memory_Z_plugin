@@ -370,7 +370,7 @@ def test_steer_marker_in_request_is_captured_as_user(tmp_path):
     asyncio.run(plugin.on_request(event, req))
     user = next(r for r in plugin.store.active(SID) if r["role"] == "user")
     assert user["source_kind"] == "user"
-    assert user["speaker_id"] == "789"
+    assert user["speaker_id"] == "test:789"
     assert user["content"] == "steer 插话"
     # 主 LLM 的 request 内容不被改写
     assert req.messages[0].content == marker
@@ -417,7 +417,7 @@ def test_midflight_marker_is_visible_and_parsed_into_user_records(tmp_path):
     assert [r["role"] for r in records] == ["user", "assistant"]
     user = next(r for r in records if r["role"] == "user")
     assert user["source_kind"] == "user"
-    assert user["speaker_id"] == "456"
+    assert user["speaker_id"] == "test:456"
     assert user["content"].startswith("以后周五要点名")
     assert "file_path: data/x.jpg" in user["content"]
     tool_row = next(r for r in records if r["role"] == "assistant")

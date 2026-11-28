@@ -481,7 +481,7 @@ L0（原始消息层）只增不减（软删 + 冷层，从不真删 ✓），�
 - **common 服务端门槛**：`common` 必须有 `user` 或 `tool:read_external` 来源；只有 bot 自述、`read_self`、`tool:action` 的 common 一律降级为 self/fact；旧 common 启动时一次性修复，原文保留。
 - **审计/合并**：审计拒绝 assistant-only 升 common；合并保留来源并重新检查，全 assistant 结果降级。
 - **提示词**：保留原 `bot=1` 回声防线，补 common 来源门槛与 tool 语义；事实块使用 `[U]/[T]/[A]` 来源标签 + 说话人/会话，静态图例。
-- **Midflight**：兼容 `[[MIDFLIGHT_INBOX_START]]` / `[[MIDFLIGHT_INBOX_END]]`（midflight v1.5.0，默认开）；按官方格式解析 `message_id/user_id/nickname/group_id/content`，还原为正常 user 记录；主 LLM 保留标记，记忆副本去掉标记，插话顺序按 marker 行序。
+- **Midflight / 注入通道**：不依赖任何文本标记，按官方行里的 `message_id` 从框架归档（`ctx.message_history`）还原成正常 user 记录（时间、`sender_id`、昵称、原始正文）；适配 midflight v1.5.0 的 steer 纯净正文，也兼容更早版本的 `[[MIDFLIGHT_INBOX_START]]` / `[[MIDFLIGHT_INBOX_END]]` 标记（legacy 分支）。判定链：请求尾部 user 消息 → 官方行 → 归档存在 → 晚于本轮开始 → 未记过；任一不满足就跳过，绝不猜。新增设置项「记录中途插话」（默认开）。
 - **不新增** `verified_at/as_of/TTL`；沿用现有时间字段。
 - 版本 2.22.25 → 2.23.0。
 

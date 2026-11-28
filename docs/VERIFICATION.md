@@ -5,12 +5,12 @@
 - records 增加 `source_kind=user|assistant|tool`、`tool_kind=read_external|read_self|action`；旧库自动迁移，旧记录按 role/工具前缀推断。
 - common 服务端来源门槛：仅 user/tool:read_external 可支撑 common；assistant-only、read_self、action 均降级；旧 common 启动一次性修复。
 - 审计拒绝 assistant-only 升 common；合并保留来源并复查。
-- Midflight marker `[[MIDFLIGHT_INBOX_START]]` / `[[MIDFLIGHT_INBOX_END]]`：主 LLM 可见，记忆侧解析成 user 记录/干净 tool 记录；顺序与媒体走官方格式，异常 fallback。
+- **注入消息捕获**：请求尾部 user 消息 → 官方行 → 框架归档（`ctx.message_history`，按 `message_id` 锁到本会话 + incoming）→ 晚于本轮开始 → 未记过；发言人/时间以归档为准（`speaker_id=adapter:uid`）。MEDIUM 先捕一次，避免会话合并/压缩插件在 LOW 重建 `req.messages` 后丢消息。识别不确定一律跳过。
+- Midflight 兼容：v1.5.0 的 steer 纯净正文（无标记、无引导语）走归档路径；更早版本的 `[[MIDFLIGHT_INBOX_START]]` / `[[MIDFLIGHT_INBOX_END]]` 标记保留 legacy 解析；tool_result 通道的引导语/标记行为不变。
 - 事实来源标签 `[U]/[T]/[A]` + 说话人/会话；不新增 verified_at/as_of/TTL。
-- KiraAI **3.2.0-beta.1**：`1128 passed + 16 subtests`，0 failed。
-- KiraAI **3.1.2**：`1128 passed + 16 subtests`，0 failed。
-- KiraAI **3.3.0**：`1128 passed + 16 subtests`，0 failed。
-- KiraAI **3.4.0（最新）**：`1128 passed + 16 subtests`，0 failed。
+- KiraAI **3.2.0**：`1141 passed + 16 subtests`，0 failed。
+- KiraAI **3.3.0**：`1141 passed + 16 subtests`，0 failed。
+- KiraAI **3.4.0（最新）**：`1141 passed + 16 subtests`，0 failed。
 
 ## 2.22.25（2026-11-27）
 

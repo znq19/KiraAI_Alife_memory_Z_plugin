@@ -16,6 +16,12 @@
         "default": true,
         "description": "把新对话、图片识别等感知结果写进记忆；关闭后仍可查旧记忆。"
       },
+      "steer_capture": {
+        "type": "switch",
+        "name": "记录中途插话",
+        "default": true,
+        "description": "bot 连续干活时中途插进来的消息（steer 等注入通道）在批次事件里看不到，开启后按官方 message_id 从框架归档还原成正常用户记录（含发言人、时间）。识别不确定时一律跳过，不会把提示词或缓存块记成人话。关闭后这类消息不入记忆。"
+      },
       "bootstrap_seed": {
         "type": "string",
         "name": "旧历史播种",
