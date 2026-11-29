@@ -301,6 +301,9 @@ def render_prompt(template: str, content_max: int, reason_max: int) -> str:
 class Settings(Strict):
     enabled: bool = True
     capture_enabled: bool = True
+    # 中途注入（steer 等）进来的用户消息：从请求尾部按 message_id 还原成记忆。
+    # 关闭后只记批次事件，注入内容不再入记忆（等于旧行为）。
+    steer_capture: bool = True
     bootstrap_seed: Literal["auto", "always", "off"] = "auto"
     inject_recent_raw: bool = False
     auto_inject: bool = True

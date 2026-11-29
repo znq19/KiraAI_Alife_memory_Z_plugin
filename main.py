@@ -8,7 +8,9 @@ import inspect
 import json
 import math
 import random
+import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import HTTPException, Request
@@ -20,6 +22,10 @@ from core.prompt_manager import Prompt
 from core.chat import MessageChain
 from core.chat.message_elements import Text
 from core.utils.path_utils import get_config_path, get_data_path
+
+# 老宿主/测试桩可能没有 MEDIUM（3.x 之前只有 LOW/MEDIUM/HIGH 中的部分），
+# 缺失时退回 LOW，保证装饰器在导入期不会炸。
+_PRIORITY_MEDIUM = getattr(Priority, "MEDIUM", Priority.LOW)
 from core.logging_manager import get_logger
 
 from .logfmt import provider_log_brief
@@ -138,7 +144,9 @@ NEIGHBOR_VERB_PREDICATES = {
 
 COMMON_CATEGORY = "common"
 _GROUPED_RULES = (
-    _GROUPED_FACT_DOC + FACT_RELATION_RULE + "\n" + CATEGORY_CODE_LEGEND + "\n"
+    _GROUPED_FACT_DOC + FACT_RELATION_RULE + "\n"
+    + CATEGORY_CODE_LEGEND + "\n"
+    + "来源：U=用户 T=工具读取 A=助手自述。\n"
 )
 _COMMON_RULE = (
     "【常识】块是世界知识/场域规则，仍按事实读；※只是标识；"
@@ -168,6 +176,214 @@ def common_block_candidate(fact, sid, cfg):
     if str((fact or {}).get("sid") or "") == str(sid):
         return True
     return str(getattr(cfg, "common_field_mode", "allow")) == "lift"
+
+TOOL_SELF_READ = {
+    "SearchMemoryArchive", "GetProfile", "MemoryOverview",
+    "search_memory_archive", "get_profile", "memory_overview",
+}
+TOOL_ACTION = {
+    "Memorize", "CorrectMemory", "memorize", "correct_memory",
+}
+
+def classify_tool(name):
+    """Conservative tool source classification; unknown never supports common."""
+    name = str(name or "").strip()
+    low = name.casefold()
+    if name in TOOL_SELF_READ or low in {x.casefold() for x in TOOL_SELF_READ}:
+        return "read_self"
+    if name in TOOL_ACTION or low in {x.casefold() for x in TOOL_ACTION}:
+        return "action"
+    if any(x in low for x in (
+        "search", "web", "fetch", "http", "browser", "crawl",
+        "read_file", "readfile", "read", "query", "url",
+    )):
+        return "read_external"
+    return "unknown"
+
+def _optional_tool_call_hook(priority=Priority.LOW):
+    """3.1.x has no ON_TOOL_CALL; keep the handler as a plain method there."""
+    decorator = getattr(on, "tool_call", None)
+    if decorator is None:
+        return lambda fn: fn
+    return decorator(priority=priority)
+
+MIDFLIGHT_START = "[[MIDFLIGHT_INBOX_START]]"
+MIDFLIGHT_END = "[[MIDFLIGHT_INBOX_END]]"
+_MIDFLIGHT_RE = re.compile(
+    re.escape(MIDFLIGHT_START) + r"(.*?)" + re.escape(MIDFLIGHT_END),
+    re.S,
+)
+_MIDFLIGHT_GROUP_RE = re.compile(
+    r"^\[([^\]]+)\] \[message_id: ([^\]]*)\] "
+    r"\[group_name: (.*?) group_id: ([^\s\]]*) "
+    r"user_nickname: (.*?)(?:, group_nickname: (.*?))?, user_id: ([^\]]*)\] "
+    r"\| (.*)$"
+)
+_MIDFLIGHT_DM_RE = re.compile(
+    r"^\[([^\]]+)\] \[message_id: ([^\]]*)\] "
+    r"\[user_nickname: (.*?), user_id: ([^\]]*)\] \| (.*)$"
+)
+_MIDFLIGHT_NOTICE_RE = re.compile(
+    r"^\[([^\]]+)\] Notice \[user_id: ([^\]]*)\] \| (.*)$"
+)
+
+def _date_ts(value):
+    try:
+        return datetime.strptime(value.strip(), "%b %d %Y %H:%M %a").timestamp()
+    except Exception:
+        return time.time()
+
+def _official_line(line):
+    """解析**一行**官方消息格式；不是官方行就返回 None（不做任何猜测）。
+
+    官方行来自框架的 `_format_user_message`（群聊带群名/群号、私聊带昵称），
+    也是 midflight 各通道注入正文的唯一格式。解析出来的是"消息文本"，
+    发言人/时间最终以框架归档为准（见 `_capture_archived_line`）。
+    """
+    line = (line or "").strip()
+    if not line:
+        return None
+    m = _MIDFLIGHT_GROUP_RE.match(line)
+    if m:
+        date, mid, gname, gid, nick, card, uid, content = m.groups()
+        return {
+            "role": "user",
+            "message_id": (mid or "").strip(),
+            "time": _date_ts(date),
+            "speaker": (nick or card or uid or "").strip(),
+            "speaker_id": (uid or "").strip(),
+            "users": [(uid or "").strip()] if uid else [],
+            "content": content,
+            "source_kind": "user",
+            "category": "midflight",
+            "group_id": (gid or "").strip(),
+            "group_name": (gname or "").strip(),
+        }
+    m = _MIDFLIGHT_DM_RE.match(line)
+    if m:
+        date, mid, nick, uid, content = m.groups()
+        return {
+            "role": "user",
+            "message_id": (mid or "").strip(),
+            "time": _date_ts(date),
+            "speaker": (nick or uid or "").strip(),
+            "speaker_id": (uid or "").strip(),
+            "users": [(uid or "").strip()] if uid else [],
+            "content": content,
+            "source_kind": "user",
+            "category": "midflight",
+        }
+    m = _MIDFLIGHT_NOTICE_RE.match(line)
+    if m:
+        date, uid, content = m.groups()
+        return {
+            "role": "user",
+            "message_id": "",
+            "time": _date_ts(date),
+            "speaker": (uid or "").strip(),
+            "speaker_id": (uid or "").strip(),
+            "users": [(uid or "").strip()] if uid else [],
+            "content": content,
+            "source_kind": "user",
+            "category": "midflight",
+        }
+    return None
+
+
+def parse_midflight(text):
+    """Parse official-format lines inside the marker.
+
+    Only exact lines are accepted.  Anything else is ignored and the caller
+    falls back to the old tool-result behavior.
+    """
+    blocks = _MIDFLIGHT_RE.findall(str(text or ""))
+    if not blocks:
+        return []
+    out = []
+    for raw in blocks:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line or line.startswith("（以上是任务途中收到的新消息"):
+                continue
+            parsed = _official_line(line)
+            if parsed is not None:
+                out.append(parsed)
+    return out
+
+
+def message_role(message):
+    """请求消息的角色；兼容 OpenAIMessage 与 dict（有些插件用 dict 传历史）。"""
+    if isinstance(message, dict):
+        return message.get("role")
+    return getattr(message, "role", None)
+
+
+def openai_message_text(message):
+    """取一条请求消息里的纯文本（兼容 str 与 content-parts 两种形态）。"""
+    content = message.get("content", "") if isinstance(message, dict) else getattr(message, "content", "")
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return str(content or "")
+
+
+def chain_text(chain):
+    """把框架归档的 MessageChain 还原成文本（剥媒体占位后的原始内容）。"""
+    try:
+        return " ".join(
+            str(getattr(e, "text", None) or getattr(e, "repr", type(e).__name__) or "")
+            for e in chain
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _prefer_full_text(formatted, archived):
+    """优先用归档原文补全被"按行截断/按长度截断"的正文。
+
+    注入块是按行拼的：一条多行消息只有第一行带官方行头，解析结果会被截成
+    第一行；midflight 的 max_length 还会追加"…"。归档 chain 是完整原文，
+    只要它确实以（去掉省略号的）解析文本开头，就用归档补全；
+    否则（例如归档只有媒体占位、而格式化文本含图片描述）保留格式化文本。
+    """
+    formatted = str(formatted or "").strip()
+    archived = str(archived or "").strip()
+    if not archived:
+        return formatted
+    if not formatted:
+        return archived
+    base = formatted[:-1].strip() if formatted.endswith("…") else formatted
+    norm = lambda value: " ".join(value.split())
+    if len(archived) > len(formatted) and norm(archived).startswith(norm(base)):
+        return archived
+    return formatted
+
+
+def with_adapter(uid, adapter):
+    """`789` → `qq:789`。与 speaker_id_of() / user_ids() 同一套写法。"""
+    uid = str(uid or "").strip()
+    if not uid or uid == "unknown":
+        return ""
+    return ("%s:%s" % (adapter, uid)) if adapter and ":" not in uid else uid
+
+
+def normalize_midflight_speaker(msg, adapter):
+    """把一个解析出来的消息的发言人字段归一成 `adapter:uid`（就地修改）。"""
+    uid = with_adapter(msg.get("speaker_id"), adapter)
+    if not uid:
+        return msg
+    msg["speaker_id"] = uid
+    msg["users"] = [uid]
+    if not str(msg.get("speaker") or "").strip():
+        msg["speaker"] = uid
+    return msg
+
+
+def strip_midflight(text):
+    return _MIDFLIGHT_RE.sub("", str(text or "")).strip()
 
 MEMORY_RULES = (
     "你具有持续的分层记忆。用户消息里的 alife_memory（m 字段是记忆简报）"
@@ -288,6 +504,8 @@ def brief(perception):
                             bits.append(str(row[3]))
                         if len(row) > 4 and row[4]:
                             bits.append(str(row[4]))
+                        if len(row) > 5 and row[5]:
+                            bits.append(str(row[5]))
                         lines.append("%s %s" % (code, " ".join(bits)))
             else:                                 # 扁平视图 ✓
                 for row in raw_facts:
@@ -677,10 +895,14 @@ class AlifeMemoryPlugin(BasePlugin):
         self.seen_window = RecallWindow()
         self._recall_outputs = {}
         self._own_outputs = set()
+        # 注入消息（steer 等）→ 归档查询结果缓存；同一轮多个 step 会反复看到同一条。
+        self._steer_seen = {}
         self._bootstrap_notified = set()
         self._access_seen = {}
         self._memo = {}
         self._prewarm_seen = {}
+        # 工具调用名 → 来源类型；on_tool_result 无 tool_call_id，按事件顺序消费。
+        self._tool_call_meta = {}
         # 轮换槽位：每个会话一批「相关但还没召回过的」记忆（v2.15.0）
         self.rotation = {}
         # v2.18.19：**最近一次清单**的序号表 ✓（每会话一份 ✓ 每次召回重建 ✓）
@@ -988,6 +1210,13 @@ class AlifeMemoryPlugin(BasePlugin):
                 logger.info(
                     "[记忆·Z] 发现 %s 条历史「降级拼接」事实，已排入重做队列", marked
                 )
+            if str(await self.store.call("get_state", "common_source_gate") or "") != "1":
+                fixed = await self.store.call("sanitize_common_sources")
+                await self.store.call("set_state", "common_source_gate", "1")
+                if fixed:
+                    logger.info(
+                        "[记忆·Z] 存量 common 来源修复：%d 条无有效来源已降级", fixed
+                    )
         except Exception as exc:
             logger.warning("[记忆·Z] 历史拼接事实回填标记失败（下次启动会重试）：%s", exc)
         # ★ 2026-10-11：存量配置**一次性**迁移（只调整"自我认知"那两个键 ✓ 别的一律不碰 ✓）
@@ -2992,11 +3221,33 @@ class AlifeMemoryPlugin(BasePlugin):
         #   （内部节流 ✓ 真正干活在线程里 ✓ ⇒ **不阻塞对话** ✓）
         asyncio.create_task(self._cold_auto_once())
 
+    @on.llm_request(priority=_PRIORITY_MEDIUM)
+    async def capture_injected_early(self, event, req: LLMRequest, *_):
+        """先于 LOW 优先级的重建者（会话合并/上下文压缩）把注入消息收下来。
+
+        这些插件会在 ON_LLM_REQUEST 里整体重建 `req.messages`，跑在 LOW 的
+        捕获会看不到原始尾部。这里只读、只扫尾部几条，且与 on_request 的
+        第二次捕获共用同一套去重（`_steer_seen` + 记录 id 幂等）。
+        """
+        cfg = self.runtime_settings()
+        if not cfg.enabled or not cfg.capture_enabled:
+            return
+        if not getattr(cfg, "steer_capture", True):
+            return
+        try:
+            await self._capture_injected_user_messages(event, req)
+        except Exception:
+            logger.debug("[记忆·Z] 注入消息预捕获失败（跳过）", exc_info=True)
+
     @on.llm_request(priority=Priority.LOW)
     async def on_request(self, event, req: LLMRequest, *_):
         cfg = self.runtime_settings()
         if not cfg.enabled:
             return
+        # midflight steer 模式：消息已进入当前 request.messages，先还原成 user 记录。
+        if cfg.capture_enabled and getattr(cfg, "steer_capture", True):
+            # 中途注入（steer 等）的 user 消息：不进批次事件，只能从请求尾部还原。
+            await self._capture_injected_user_messages(event, req)
         # Adapters may finish connecting after startup; retry pending merges once.
         if not self.identity_settled:
             self.identity_settled = True
@@ -4167,9 +4418,12 @@ class AlifeMemoryPlugin(BasePlugin):
                         #   （bot 要能引用来源 ✓ 集成测试钉着这一点 ✓）
                         src = ("[%s]" % row["src"]) if row.get("src") else ""
                         from_sid = ("@" + str(row["from"])) if row.get("from") else ""
+                        src_tag = {
+                            "user": "[U]", "assistant": "[A]", "tool": "[T]",
+                        }.get(str(row.get("src_kind") or ""), "")
                         out_lines.append(
-                            ("%s %s｜%s %s %s %s%s" % (
-                                cat, who, body, mark, when, src, from_sid,
+                            ("%s %s %s｜%s %s %s %s%s" % (
+                                src_tag, cat, who, body, mark, when, src, from_sid,
                             )).replace("  ", " ").strip()
                         )
                 if prof.get("rel"):
@@ -4234,6 +4488,164 @@ class AlifeMemoryPlugin(BasePlugin):
         # {c,u,x} 列表，两种形态都没有 id；旧实现因此永远取不到 id。
         return text
 
+    async def _capture_midflight_text(self, event, text, adapter=""):
+        """旧通道：解析 marker 包裹的官方行并入库（兼容 1.5.0 及更早的版本）。
+
+        新版本 steer 通道不再加 marker，走 `_capture_injected_user_messages`。
+        这里只负责"已经明确带边界标记"的文本——历史版本仍在用，不能删。
+        """
+        messages = parse_midflight(text)
+        if not messages:
+            return 0
+        sid = event_sid(event) or str(getattr(event, "sid", "") or "")
+        if not sid:
+            return 0
+        for msg in messages:
+            normalize_midflight_speaker(msg, adapter)
+            await self.store.call(
+                "capture",
+                sid,
+                "midflight:" + (msg.get("message_id") or hashlib.sha256(
+                    str(text).encode()
+                ).hexdigest()),
+                [msg],
+            )
+        return len(messages)
+
+    @staticmethod
+    def _steer_time_floor(event, now=None):
+        """注入消息的时间下限：不早于本轮开始（留 60s 时钟偏差）。
+
+        没有这个下限，历史里被复述/引用的旧消息会被当成"刚插进来的"。
+        """
+        now = time.time() if now is None else now
+        try:
+            started = float(getattr(event, "timestamp", 0) or 0)
+        except (TypeError, ValueError):
+            started = 0.0
+        if started > 0:
+            # 只留 5 秒时钟偏差：注入的消息一定发生在"本轮开始之后"；
+            # 上一轮遗留、被别的插件塞进历史的旧消息必须被挡在外面。
+            return started - 5.0
+        return now - 86400.0
+
+    def _remember_steer_seen(self, key, now):
+        self._steer_seen[key] = now
+        while len(self._steer_seen) > 1024:
+            self._steer_seen.pop(next(iter(self._steer_seen)))
+
+    async def _capture_archived_line(self, sid, adapter, parsed, event):
+        """把一条官方行还原成记录：**必须**能在框架归档里查到这条消息。
+
+        归档校验是这里的核心防线：提示词缓存块、记忆简报、用户粘贴的聊天记录、
+        伪造的 [message_id: ...] 都查不到对应归档 ⇒ 一律跳过，绝不猜。
+        """
+        mid = str(parsed.get("message_id") or "").strip()
+        if not mid:
+            return False
+        cache_key = (sid, mid)
+        now = time.time()
+        seen_at = self._steer_seen.get(cache_key)
+        if seen_at is not None and now - seen_at < 3600:
+            return False
+        history = getattr(self.ctx, "message_history", None)
+        if history is None:
+            return False
+        try:
+            record = await history.get_message(
+                session_id=sid, platform_message_id=mid, direction="incoming",
+            )
+        except Exception:
+            logger.debug("[记忆·Z] 注入消息归档查询失败（跳过）", exc_info=True)
+            return False
+        if record is None:
+            return False
+        ts = float(getattr(record, "timestamp", 0) or 0)
+        if ts and ts < self._steer_time_floor(event, now):
+            return False
+
+        uid = with_adapter(
+            getattr(record, "sender_id", "") or parsed.get("speaker_id"), adapter)
+        content = str(parsed.get("content") or "")
+        archived = chain_text(getattr(record, "chain", None))
+        content = _prefer_full_text(content, archived)
+        if not content:
+            return False
+
+        entry = {
+            "role": "user",
+            "content": content,
+            "time": ts or parsed.get("time") or now,
+            "users": [uid] if uid else [],
+            "speaker": str(getattr(record, "sender_name", "") or parsed.get("speaker") or ""),
+            "speaker_id": uid,
+            "source_kind": "user",
+            "category": "midflight",
+            "group_id": parsed.get("group_id", ""),
+            "group_name": parsed.get("group_name", ""),
+        }
+        await self.store.call("capture", sid, "midflight:" + mid, [entry])
+        self._remember_steer_seen(cache_key, now)
+        return True
+
+    async def _capture_injected_user_messages(self, event, req):
+        """捕获"进了本轮请求、却没走批次事件"的用户消息（steer 等注入通道）。
+
+        判定链（任一不满足就跳过，宁可少记也不记错）：
+          ① 请求**尾部连续**的 user 消息（本轮真实用户输入在 user_prompt，不在
+             messages；历史消息永远不在尾部）；
+          ② 官方消息行格式（提示词缓存块/记忆简报/系统提醒都没有这个头）；
+          ③ 该 message_id 在框架归档里真实存在（本会话、incoming）；
+          ④ 归档时间不早于本轮开始；
+          ⑤ 同一 message_id 只记一次（内存缓存 + 记录 id 幂等）。
+        """
+        messages = getattr(req, "messages", None) or []
+        tail = []
+        for message in reversed(messages):
+            if message_role(message) != "user":
+                break
+            tail.append(message)
+            if len(tail) >= 20:
+                break
+        if not tail:
+            return 0
+        sid = event_sid(event) or str(getattr(event, "sid", "") or "")
+        if not sid:
+            return 0
+        adapter = str(getattr(getattr(event, "session", None), "adapter_name", "") or "")
+        captured = 0
+        for message in reversed(tail):
+            text = openai_message_text(message)
+            if not text:
+                continue
+            if MIDFLIGHT_START in text:
+                captured += await self._capture_midflight_text(event, text, adapter)
+                continue
+            for line in text.splitlines():
+                parsed = _official_line(line)
+                if parsed is None or not parsed.get("message_id"):
+                    continue
+                if await self._capture_archived_line(sid, adapter, parsed, event):
+                    captured += 1
+        return captured
+
+
+    @_optional_tool_call_hook(priority=Priority.LOW)
+    async def on_tool_call(self, ctx, *_):
+        """记录工具名对应的来源类型；on_tool_result 没有 tool_call_id，按序消费。"""
+        try:
+            event = getattr(ctx, "event", None)
+            sid = str(getattr(event, "sid", "") or "")
+            eid = str(getattr(event, "event_id", "") or "")
+            key = eid + "|" + sid
+            name = str(getattr(getattr(ctx, "tool", None), "name", "") or "")
+            bucket = self._tool_call_meta.setdefault(key, [])
+            bucket.append(classify_tool(name))
+            if len(bucket) > 32:
+                del bucket[:-32]
+        except Exception:
+            logger.debug("[记忆·Z] 工具来源分类跳过", exc_info=True)
+
     @on.tool_result(priority=Priority.LOW)
     async def on_tool_result(self, event, result, *_):
         if not self.runtime_settings().enabled or not self.settings.capture_enabled:
@@ -4249,9 +4661,30 @@ class AlifeMemoryPlugin(BasePlugin):
         if digest in self._own_outputs:
             self._own_outputs.discard(digest)
             return
+        # Midflight 注入的用户消息：主 LLM 仍看到原始 text；记忆侧另存 user。
+        mid_messages = parse_midflight(text)
+        clean_text = strip_midflight(text) if mid_messages else text
+        detached = bool(mid_messages)
+        if mid_messages:
+            _adapter = str(getattr(getattr(event, "session", None), "adapter_name", "") or "")
+            for msg in mid_messages:
+                normalize_midflight_speaker(msg, _adapter)
+                await self.store.call(
+                    "capture",
+                    event.sid,
+                    "midflight:" + (msg.get("message_id") or digest),
+                    [msg],
+                )
+        _tool_key = str(event.event_id) + "|" + str(event.sid)
+        _bucket = self._tool_call_meta.get(_tool_key) or []
+        _tool_kind = _bucket.pop(0) if _bucket else "unknown"
+        if not _bucket:
+            self._tool_call_meta.pop(_tool_key, None)
+        # 记忆自己的工具载荷（SearchMemoryArchive/GetProfile）不进 tool 记录；
+        # 但其中夹带的 midflight 用户消息已经在上方单独保存。
         if looks_like_memory_payload(text):
             return
-        text = capture_text(text)  # 工具返回里若夹带协议外壳，也不该进记忆
+        text = capture_text(clean_text)
         if not text:
             return
         key = str(event.event_id) + ":tool:" + digest
@@ -4267,9 +4700,16 @@ class AlifeMemoryPlugin(BasePlugin):
                     "summary": TOOL_RESULT_PREFIX + tool_preview(text),
                     "time": time.time(),
                     "users": user_ids(event),
+                    "source_kind": "tool",
+                    "tool_kind": _tool_kind,
                 }
             ],
         )
+        if detached:
+            logger.debug(
+                "[记忆·Z] midflight 还原 %d 条用户消息；工具记录已去标记",
+                len(mid_messages),
+            )
 
     async def accessible(self, event, record_id, include_deleted=False):
         if not self.runtime_settings().enabled:
