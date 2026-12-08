@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import HTTPException, Request
+from pydantic import ValidationError
 from openai import APITimeoutError, APIConnectionError
 from core.plugin import BasePlugin, PageMenu, PluginPage, Priority, on, register
 from core.provider import LLMRequest
@@ -41,6 +42,8 @@ from .contracts import (
     Search,
     Settings,
     dump,
+    field_error_detail,
+    format_field_error,
     parse_output,
     NameEdit,
     EntityRefresh,
@@ -875,6 +878,11 @@ def _public_settings_dump(settings):
 
 def revision(settings):
     return hashlib.sha256(dump(settings.model_dump()).encode()).hexdigest()
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 
 class AlifeMemoryPlugin(BasePlugin):
@@ -1831,43 +1839,50 @@ class AlifeMemoryPlugin(BasePlugin):
             return response.text_response
 
         last_exc = None
+        # ★ 2026-12-09（用户实拍）：链路失败时原来打 `pid:mid` 内部 id ✗
+        #   与启动日志/面板统一成「模型名 · 提供商」✓（解析失败也只是"未命名模型"，绝不吐哈希）
+        try:
+            _label_of = self._model_label_of()
+        except Exception:      # 测试桩/极端场景：没有该方法也绝不能影响调用 ✓
+            _label_of = lambda _ref: str(_ref)   # noqa: E731
         for idx, ref in enumerate(refs, 1):
+            _ref = _label_of(ref)
             try:
                 client = self._llm_client(ref)
             except Exception as exc:
                 client = None
-                chain_errors.append("第%d档 %s 取客户端失败(%s)" % (idx, ref, type(exc).__name__))
+                chain_errors.append("第%d档 %s 取客户端失败(%s)" % (idx, _ref, type(exc).__name__))
             if client is None:
                 if not chain_errors or not chain_errors[-1].startswith("第%d档" % idx):
-                    chain_errors.append("第%d档 %s 无客户端" % (idx, ref))
+                    chain_errors.append("第%d档 %s 无客户端" % (idx, _ref))
                 continue
             try:
                 call = client.chat(req)
                 response = (await asyncio.wait_for(call, link_timeout)
                             if link_timeout else await call)
             except (APITimeoutError, asyncio.TimeoutError):
-                chain_errors.append("第%d档 %s 超时" % (idx, ref))
+                chain_errors.append("第%d档 %s 超时" % (idx, _ref))
                 last_exc = TimeoutError()
                 continue
             except APIConnectionError:
-                chain_errors.append("第%d档 %s 连接失败" % (idx, ref))
+                chain_errors.append("第%d档 %s 连接失败" % (idx, _ref))
                 last_exc = ConnectionError()
                 continue
             except Exception as exc:
-                chain_errors.append("第%d档 %s 异常(%s)" % (idx, ref, type(exc).__name__))
+                chain_errors.append("第%d档 %s 异常(%s)" % (idx, _ref, type(exc).__name__))
                 last_exc = exc
                 continue
             if response.tool_calls:
-                chain_errors.append("第%d档 %s 意外工具调用" % (idx, ref))
+                chain_errors.append("第%d档 %s 意外工具调用" % (idx, _ref))
                 continue
             text = response.text_response
             if not (text or "").strip():
-                chain_errors.append("第%d档 %s 空响应" % (idx, ref))
+                chain_errors.append("第%d档 %s 空响应" % (idx, _ref))
                 continue
             if idx > 1:
                 logger.info(
                     "[记忆·Z] 模型链路 %s 已回退到第 %d 档：%s ✓（前面失败的：%s）",
-                    purpose, idx, ref, "；".join(chain_errors),
+                    purpose, idx, _ref, "；".join(chain_errors),
                 )
             return text
 
@@ -5654,8 +5669,12 @@ class AlifeMemoryPlugin(BasePlugin):
             raise HTTPException(413, "request too large")
         try:
             return parse_output((await request.body()).decode("utf-8"), contract)
+        except ValidationError as exc:
+            raise HTTPException(
+                422, field_error_detail(exc, "请求格式不正确")
+            ) from None
         except (ValueError, TypeError):
-            raise HTTPException(422, "invalid request schema") from None
+            raise HTTPException(422, "请求格式不正确（不是合法的 JSON）") from None
 
     @staticmethod
     def _plugin_version():
@@ -5992,6 +6011,25 @@ class AlifeMemoryPlugin(BasePlugin):
         except Exception:
             pass
 
+    @staticmethod
+    def _opaque_label(value, fallback):
+        """长得像内部 id 的字符串（32 位以上十六进制 / UUID 形状）⇒ 换可读占位。
+
+        3.0/3.4 的模型 id 是哈希，直接写日志/界面都无法辨认；宁可写"未命名模型"，
+        让用户知道是**未解析**而不是一个真名字。
+        """
+        text = str(value or "").strip()
+        if not text:
+            return fallback
+        # 只认两种"内部 id"形态，避免误伤正常名字（例如 gpt-5-nano-2025-08-07）：
+        #   ① 32 位以上纯十六进制（3.x 的模型 id）② 标准 UUID（8-4-4-4-12）
+        compact = text.replace("-", "")
+        if len(compact) >= 24 and all(c in "0123456789abcdefABCDEF" for c in compact):
+            return fallback
+        if _UUID_RE.match(text):
+            return fallback
+        return text
+
     def _model_label_of(self):
         """返回 `ref -> "可读名 · 提供商"` 的解析函数（日志用 ✓ 与面板同一套规则 ✓）
 
@@ -6018,15 +6056,18 @@ class AlifeMemoryPlugin(BasePlugin):
                 prov = providers.get(pid) or {}
                 models = (prov.get("model_config") or {}) if isinstance(prov, dict) else {}
                 entry = None
-                for kind in ("llm", "embedding"):
+                for kind in ("llm", "embedding", "rerank", "decision"):
                     entry = (models.get(kind) or {}).get(mid)
                     if entry is not None:
                         break
                 name, _legacy = self._model_entry_name(mid, entry) if mid else (key, [])
                 pname = (prov.get("name") or pid) if isinstance(prov, dict) else pid
+                # 模型名 / 提供商名本身是内部 id（32 位哈希、UUID）时换成可读占位 ✓
+                name = self._opaque_label(name, "未命名模型")
+                pname = self._opaque_label(pname, "未知提供商")
                 label = (name + " · " + pname) if pname else name
             except Exception:
-                label = key
+                label = self._opaque_label(key.split(":", 1)[-1], "未知模型")
             cache[key] = label
             return label
 
@@ -6053,6 +6094,8 @@ class AlifeMemoryPlugin(BasePlugin):
     async def api_models(self):
         result = []
         seen_ids = set()
+        # 日志用：与面板同一套「可读名 · 提供商」规则（绝不把内部 id 写进日志 ✓）
+        _label_of = self._model_label_of()
 
         def _push(pid, kind, mid, entry, pname, src, ptype=None):
             """加入一个模型（按 `pid:mid` 去重 ✓）"""
@@ -6134,7 +6177,12 @@ class AlifeMemoryPlugin(BasePlugin):
             default_refs.append((_pid, _mid, _label, _key))
             if _pid not in pids:
                 pids.append(_pid)
-                logger.info("[记忆·Z] 默认模型指向的提供商不在任何列表里 ⇒ 已补进下拉：%s", _pid)
+                # 日志写可读的提供商名（3.0 的 provider id 是 UUID ✗ 不能直接吐）
+                _pname_log = self._opaque_label(_name_of(_pid) or _pid, "未知提供商")
+                logger.info(
+                    "[记忆·Z] 默认模型指向的提供商不在任何列表里 ⇒ 已补进下拉：%s",
+                    _pname_log,
+                )
 
         def _type_of(pid):
             """提供商**类型**（kira 注册的那类 ✓，含插件实现的类型 ✓）"""
@@ -6238,15 +6286,23 @@ class AlifeMemoryPlugin(BasePlugin):
             _kind = "embedding" if _key.endswith("embedding") else "llm"
             _push(_pid, _kind, _mid, _entry,
                   (_name_of(_pid) or _pid) + "（默认%s）" % _label, "default", _type_of(_pid))
-            logger.info("[记忆·Z] 默认%s模型不在任何列表里 ⇒ 已补进下拉：%s:%s", _label, _pid, _mid)
+            # 日志写可读名（不吐 pid:mid 这种内部引用 ✗）
+            logger.info(
+                "[记忆·Z] 默认%s模型不在任何列表里 ⇒ 已补进下拉：%s",
+                _label, _label_of("%s:%s" % (_pid, _mid)),
+            )
 
         # ★ 2026-10-15：把**接口实际返回了什么**写进日志 ✓（面板零改动 ✓ 只在内容变化时打印 ✓）
+        # ★ 2026-12-09（用户实拍）：这里原来直接打 `pid:mid` 内部 id ✗
+        #   3.0/3.4 的模型 id 是 32 位哈希 ⇒ 日志一片鬼画符，排查时完全看不懂 ✗
+        #   ⇒ 用与面板同一套可读名（`模型名 · 提供商`）✓ 判重仍用 id（内部值 ✓ 不打印 ✓）
         try:
             _sig = (len(result), tuple(m["id"] for m in result[:3]))
             if getattr(self, "_models_log_sig", None) != _sig:
                 self._models_log_sig = _sig
                 logger.info("[记忆·Z] 模型下拉清单：共 %d 个 —— %s%s",
-                            len(result), "、".join(str(m["id"]) for m in result[:14]),
+                            len(result),
+                            "、".join(_label_of(m["id"]) for m in result[:14]),
                             "…" if len(result) > 14 else "")
         except Exception:
             pass
@@ -6483,31 +6539,45 @@ class AlifeMemoryPlugin(BasePlugin):
             for f in rows
         ]
 
+    def _validate_fact_patch(self, edit):
+        """只校验这次**真正改动**的字段（同步，供 to_thread 调用）。
+
+        为什么不能整条重验：老库里可能存在新校验不接受的旧数据（例如
+        v2.22.20 之前的「是/认为」类关系谓词、或空来源）。用户只改正文时
+        不该被这些历史问题拦住 —— 否则那条事实从此再也保存不了。
+        未改动字段不参与判定，只在 debug 日志里留痕；改动字段照旧严格校验。
+        """
+        with self.store.connect() as db:
+            old = self.store.row(
+                db.execute("SELECT * FROM facts WHERE id=?", (edit.target,)).fetchone()
+            )
+        if old is None:
+            raise ValueError("这条事实不存在（可能已被删除）")
+        changed = {k: v for k, v in edit.patch.items() if k != "deleted"}
+        data = {k: old[k] for k in Fact.model_fields if k != "source_ids"}
+        data["source_ids"] = old["sources"]
+        data.update(changed)
+        try:
+            Fact.model_validate(data)
+        except ValidationError as exc:
+            blocking = [
+                error
+                for error in exc.errors()
+                if error.get("loc") and str(error["loc"][0]) in changed
+            ]
+            if blocking:
+                raise ValueError(format_field_error(blocking[0])) from None
+            logger.debug(
+                "[记忆·Z] 事实 %s 有历史遗留的非法字段（本次未改动），放行保存",
+                edit.target,
+            )
+
     @register.api(method="POST", path="/edit", auth=True)
     async def api_edit(self, request: Request):
         edit = await self.body(request, Edit)
         try:
             if edit.kind == "fact" and edit.patch != {"deleted": True}:
-
-                def validate_fact():
-                    with self.store.connect() as db:
-                        old = self.store.row(
-                            db.execute(
-                                "SELECT * FROM facts WHERE id=?", (edit.target,)
-                            ).fetchone()
-                        )
-                        if old is None:
-                            raise ValueError("fact not found")
-                        data = {
-                            k: old[k] for k in Fact.model_fields if k != "source_ids"
-                        }
-                        data["source_ids"] = old["sources"]
-                        data.update(
-                            {k: v for k, v in edit.patch.items() if k != "deleted"}
-                        )
-                        Fact.model_validate(data)
-
-                await asyncio.to_thread(validate_fact)
+                await asyncio.to_thread(self._validate_fact_patch, edit)
             # ★ 2026-09-27（用户实测）：**纯删除不参与版本比对** ✓
             #   删的是「删除」这件事本身 —— 不覆盖别人的内容 ✓ 且可还原（回收站 ✓）
             #   此前从「任务明细 → 查看与编辑」进来带的是**快照里的旧版本号** ✗
@@ -6519,8 +6589,9 @@ class AlifeMemoryPlugin(BasePlugin):
             await self.store.call("edit", **_p)
         except Conflict:
             raise HTTPException(409, "memory changed; reload before saving") from None
-        except ValueError:
-            raise HTTPException(422, "invalid memory edit") from None
+        except ValueError as exc:
+            # 用户看得懂才有意义：字段名 + 原因（前端会原样显示在弹窗里）
+            raise HTTPException(422, field_error_detail(exc, "这条记忆无法保存，请检查输入")) from None
         return {"ok": True}
 
     @register.api(method="POST", path="/memory", auth=True)

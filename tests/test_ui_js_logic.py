@@ -52,12 +52,12 @@ function extract(name) {
 }
 
 const want = ["esc", "modelLabel", "kindsFor", "kindTag", "marqueeName", "markMarquees", "restoreKeysOf", "hostDefaultLabel", "plainModelSelect", "chainCombo", "chainLookup", "chainKeyOf", "chainRefsOf", "chainNameOf",
-              "chainRowHtml", "chainListHtml"];
+              "chainRowHtml", "chainListHtml", "chainPickAction"];
 const code = want.map(extract).join("\n");
 const sandbox = { Set, Map, Array, String, Object, JSON, console, config: { settings: {} },
   };
 require("vm").createContext(sandbox);
-require("vm").runInContext(code + "\n;globalThis.__fn={modelLabel,chainLookup,chainListHtml,chainRefsOf,marqueeName,markMarquees,restoreKeysOf,hostDefaultLabel,plainModelSelect,chainCombo};", sandbox);
+require("vm").runInContext(code + "\n;globalThis.__fn={modelLabel,chainLookup,chainListHtml,chainRefsOf,marqueeName,markMarquees,restoreKeysOf,hostDefaultLabel,plainModelSelect,chainCombo,chainPickAction};", sandbox);
 const F = sandbox.__fn;
 
 const dup = [
@@ -139,6 +139,12 @@ console.log(JSON.stringify({
     escaped: F.marqueeName("a<b>&c"),
   },
   toggled,
+  // ★ 2026-12-09（用户实拍"选哪个都变回默认"）：未选中的行点＋必须等于"加入"✓
+  pick: {
+    plus_on_unselected: F.chainPickAction(false, false),
+    plus_on_selected: F.chainPickAction(true, false),
+    x_on_selected: F.chainPickAction(true, true),
+  },
 }));
 """
 
@@ -187,6 +193,21 @@ def test_legacy_single_model_still_counts_as_first_link():
     data = _run_driver()
     assert data["legacy_fallback"] == 1, "旧单模型值没有回退成第 1 档 ✗"
 
+
+def test_plus_on_unselected_row_adds_the_model():
+    """★ 2026-12-09（用户实拍）：未选中行的「＋」必须等于"加入回退链" ✓
+
+    旧实现把 `＋` 当成一律移除 ✗ ⇒ 未选中的行点了毫无反应 ✗
+    ⇒ 用户看到的就是"模型选哪个都还是跟随默认" ✗
+    """
+    data = _run_driver()
+    pick = data["pick"]
+    assert pick["plus_on_unselected"] == "add", (
+        "未选中行点＋应当是「加入」，实际 %s ✗" % pick["plus_on_unselected"])
+    assert pick["plus_on_selected"] == "none", (
+        "已选中行点本体不应移除（只有 ✕ 才移除），实际 %s ✗" % pick["plus_on_selected"])
+    assert pick["x_on_selected"] == "remove", (
+        "已选中行点✕应当移除，实际 %s ✗" % pick["x_on_selected"])
 
 def test_long_model_name_marquee_is_ready_for_scrolling():
     """★ 用户要求：名字太长（名+提供商+撞车后缀）⇒ 悬停与选中时**横向滚动** ✓

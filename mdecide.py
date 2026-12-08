@@ -341,6 +341,42 @@ def _link_key(link):
     return (endpoint_of(base) if base else "", key, model)
 
 
+def _looks_internal(value):
+    """32 位以上十六进制 / UUID 形状 ⇒ 内部 id（日志里不可读）。"""
+    text = str(value or "").strip()
+    compact = text.replace("-", "")
+    if len(compact) >= 24 and all(c in "0123456789abcdefABCDEF" for c in compact):
+        return True
+    return bool(re.match(
+        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        text,
+    ))
+
+
+def _readable_ref(ref, provider_mgr=None):
+    """`pid:mid` → 「模型名 · 提供商」；解析不到也绝不吐哈希。"""
+    text = str(ref or "")
+    try:
+        pid, mid = split_uuid(text)
+    except Exception:
+        return text
+    if not pid or not mid:
+        return text
+    name = pname = ""
+    try:
+        info = provider_mgr.get_model_info(pid, mid) if provider_mgr is not None else None
+        if info is not None:
+            name = str(getattr(info, "model_name", "") or "").strip()
+            pname = str(getattr(info, "provider_name", "") or "").strip()
+    except Exception:
+        pass
+    if not name:
+        name = "未命名模型" if _looks_internal(mid) else mid
+    if not pname:
+        pname = "未知提供商" if _looks_internal(pid) else pid
+    return (name + " · " + pname) if pname else name
+
+
 def _resolve_jev_chain(settings, provider_mgr, primary, primary_ref):
     """把 `jev_models` + `jev_decision_models`（有序 ≤10）解析成 [(endpoint, api_key, model), ...]
 
@@ -375,7 +411,10 @@ def _resolve_jev_chain(settings, provider_mgr, primary, primary_ref):
             base = _pick(conf, _BASE_KEYS)
             key = _env(_pick(conf, _KEY_KEYS))
             if not base or not key:
-                logger.info("[记忆·Z] JEV 回退链跳过 %s（缺接口地址/密钥）", ref)
+                logger.info(
+                    "[记忆·Z] JEV 回退链跳过 %s（缺接口地址/密钥）",
+                    _readable_ref(ref, provider_mgr),
+                )
                 continue
             model_name = str(getattr(info, "model_name", "") or "").strip() or mid
             link = (endpoint_of(base), key, model_name)
@@ -428,10 +467,13 @@ def resolve_config(settings: Any, provider_mgr: Any = None) -> JevConfig:
                 )
             if not base or not key:
                 # 诊断一行：让用户知道“选了模型但连不上”缺的是哪一样 ✓
+                # 提供商名可能是 UUID（3.x WebUI 建的）⇒ 换成「模型名 · 提供商」
+                # 或可读占位，绝不把哈希写进用户日志 ✓
                 logger.warning(
                     "[记忆·Z] JEV 连接信息不完整（base=%s key=%s，提供商 %s）"
                     "—— 请在「设置 → 提供商」检查该模型的接口地址与密钥",
-                    "有" if base else "缺", "有" if key else "缺", pid,
+                    "有" if base else "缺", "有" if key else "缺",
+                    _readable_ref("%s:%s" % (pid, mid), provider_mgr),
                 )
         except Exception:  # noqa: BLE001 —— 解析失败不得影响插件
             pass

@@ -201,13 +201,17 @@ async function api(path, body) {
       throw err;
     }
     const detail = await r.json().catch(() => ({}));
+    // ★ 2026-12-09（用户实测）：旧文案对所有 422 都说"检查关系是否表达具体含义"
+    //   ⇒ 实际原因是别的字段时完全误导 ✗。现在后端会回**字段级中文原因**
+    //   （例如"实体：不能为空"/"关系第 1 条：谓词没有表达具体关系"），原样展示 ✓
+    const reason =
+      typeof detail.detail === "string" && detail.detail.trim()
+        ? detail.detail.trim()
+        : "";
     throw Error(
       r.status === 422
-        ? "输入不符合要求：请检查必填项、范围，以及关系是否表达具体含义。" +
-            (typeof detail.detail === "string" &&
-            /[\u3400-\u9fff]/.test(detail.detail)
-              ? detail.detail
-              : "")
+        ? "输入不符合要求：" +
+            (reason || "请检查必填项、长度和取值范围。")
         : r.status === 409
           ? "配置已在别处被改动 ⇒ 请刷新页面后重试（本次未保存）"
           : "操作失败（" + r.status + "），请检查连接或登录状态。",
@@ -1744,6 +1748,14 @@ function markMarquees(root) {
   });
 }
 
+// ★ 2026-12-09（用户实拍：模型"选哪个都变回默认"）：
+//   未选中的行右侧是 `＋`（加），但点击处理把 `＋` 当成"移除"（只对已选行成立）
+//   ⇒ 点＋等于空操作 ⇒ 用户以为选不上、chip 一直是「跟随默认」✗
+//   把判定抽成纯函数，按"行是否已选"决定语义（可单测 ✓）
+function chainPickAction(isOn, isRemoveSymbol) {
+  if (isOn) return isRemoveSymbol ? "remove" : "none";
+  return "add";          // 未选中的行：点哪儿（含＋）都等于加入 ✓
+}
 function chainRowHtml(ref, idx, lookup) {
   return (
     '<button type="button" class="chain-item is-on" data-ref="' + esc(ref) + '">' +
@@ -1889,16 +1901,39 @@ function bindChainCombos() {
       refs = now;
       paint();
     });
+    // ★ 2026-12-09：菜单打开时会 refreshModels() 换掉 models 全局 ✗
+    //   而 lookup 是绑定时抓的快照 ⇒ 新模型的名字解析不到，显示成原始 id/旧值 ✓
+    //   另外 select 的选项也是旧列表 ⇒ `sel.value = 新 ref` 失败 ⇒ 静默变成"默认" ✗
+    //   ⇒ 见下面 paint()：现取 lookup，并确保选项存在 ✓
+    const syncSelect = () => {
+      const ref = refs[0] || "";
+      if (!ref) {
+        sel.value = "";
+        return;
+      }
+      const exists = Array.prototype.some.call(
+        sel.options || [], (o) => o.value === ref,
+      );
+      if (!exists) {
+        const opt = document.createElement("option");
+        opt.value = ref;
+        opt.textContent = chainNameOf(ref, chainLookup(models));
+        sel.appendChild(opt);
+      }
+      sel.value = ref;
+    };
     const paint = () => {
       hidden.value = refs.join("\n");
-      sel.value = refs[0] || "";
+      syncSelect();
       const boxTx = combo.querySelector(".chain-box-tx");
       const cntEl = combo.querySelector(".chain-cnt");
       if (!boxTx || !cntEl) return;            // 结构已被重渲染 ⇒ 直接跳过（不抛 ✓）
       boxTx.innerHTML =
-        marqueeName(refs.length ? chainNameOf(refs[0], lookup) : hostDefaultLabel(modelKey));
+        marqueeName(refs.length
+          ? chainNameOf(refs[0], chainLookup(models))
+          : hostDefaultLabel(modelKey));
       cntEl.textContent = refs.length ? refs.length + " 档" : "";
-      list.innerHTML = chainListHtml(refs, models, kinds, lookup);
+      list.innerHTML = chainListHtml(refs, models, kinds, chainLookup(models));
       markMarquees(combo);        // ★ 名字长到放不下 ⇒ 打标 is-wide（CSS 才会滚 ✓）
       hidden.dispatchEvent(new Event("input", { bubbles: true }));
     };
@@ -1913,11 +1948,15 @@ function bindChainCombos() {
       const ref = row.dataset.ref;
       if (e.target.dataset.up) return move(ref, -1), paint();
       if (e.target.dataset.down) return move(ref, 1), paint();
-      if (e.target.classList.contains("chain-x") || e.target.innerHTML === "＋") {
+      const act = chainPickAction(
+        row.classList.contains("is-on"),
+        e.target.classList.contains("chain-x"),
+      );
+      if (act === "none") return;                           // 已选行本体：只有 ✕ 才移除 ✓
+      if (act === "remove") {
         refs = refs.filter((r) => r !== ref);
         return paint();
       }
-      if (row.classList.contains("is-on")) return;          // 点已选行本体 ⇒ 不动（只有 ✕ 才移除）✓
       if (refs.length >= 10) return toast("回退链最多 10 档 ✓");
       refs.push(ref);
       paint();
@@ -2184,8 +2223,11 @@ function renderConfig(values) {
             : (val === "" ? "跟随默认" : String(val))));
         });
         // 链编辑器按新值重新同步 ✓（外部改了隐藏值 ⇒ 闭包状态与显示都要跟着变 ✓）
-        document.querySelectorAll(".chain-combo").forEach((c) => {
-          c.dispatchEvent(new Event("input", { bubbles: true }));
+        // ★ 2026-12-09：原来派发在 `.chain-combo`（外层容器）上 ✗
+        //   input 事件只向上冒泡 ⇒ 监听器挂在子节点 hidden input 上，**永远收不到** ✗
+        //   ⇒ 闭包 refs 仍是旧值 ⇒ 之后任一交互都会把旧链写回去（"恢复默认又变回来了"✓）
+        document.querySelectorAll('#configForm .chain-combo input[type="hidden"]').forEach((h) => {
+          h.dispatchEvent(new Event("input", { bubbles: true }));
         });
         toast("已恢复默认（" + shown.join(" ｜ ") + "）—— 记得点「保存并生效」");
       }),

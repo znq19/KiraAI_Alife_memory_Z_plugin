@@ -3002,6 +3002,12 @@ class Store:
                 #   以前 facts 白名单漏了它 ⇒ /edit 必然 422 "invalid editable fields" ✗
                 #   同函数的 record 白名单早就允许 importance ✓ 两边对齐 ✓
                 "importance",
+                # ★ 2026-12-09（用户实测：画像里改什么都保存不了）：
+                #   v2.22.25 给 Fact 加了 common_scope，WebUI 表单**每次都会提交它** ✗
+                #   而这里没同步 ⇒ 任何一次"保存修改"都 ValueError("invalid editable fields") ✗
+                #   ⇒ 前端只看到通用 422 文案，用户完全不知道为什么 ✗
+                #   契约（contracts.Edit）与工具描述早就把它算作可编辑字段 ✓ 这里补齐 ✓
+                "common_scope",
                 "deleted",
             }
         )
@@ -3035,6 +3041,18 @@ class Store:
                 (kind, target, dump(dict(old)), reason, time.time()),
             )
             updates = dict(patch)
+            if kind == "fact":
+                # 常识作用域只对 common 有意义（与 _add_fact 同一套口径）：
+                #   · 改到非 common ⇒ 清空，避免留下"fact + world"这种脏组合 ✓
+                #   · 改成 common 但没给/给空 ⇒ 按 world 落库（面板下拉框才有确定值）✓
+                category = str(updates.get("category", old["category"]) or "")
+                if category != "common":
+                    updates["common_scope"] = ""
+                else:
+                    scope = str(
+                        updates.get("common_scope", old["common_scope"]) or ""
+                    )
+                    updates["common_scope"] = "field" if scope == "field" else "world"
             if kind == "record" and "summary" in updates:
                 # 摘要改了，索引体必须跟着改：否则 FTS 里留的还是旧文字，
                 # 这条记录既不会出现在命中集里、又不满足 search_body='' 的兜底条件
