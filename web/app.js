@@ -1883,6 +1883,11 @@ async function refreshModels() {
 
 function bindChainCombos() {
   $$("#configForm .chain-combo").forEach((combo) => {
+    // ★ 2026-12-09：同一节点只绑一次 ✗
+    //   若因任何原因重复绑定（例如未来某处再次调用而不重建 DOM），
+    //   点击会先"加入"再"移除"⇒ 看起来点了没反应 ✓（这类 bug 极难查 ✓）
+    if (combo.dataset.bound === "1") return;
+    combo.dataset.bound = "1";
     const modelKey = combo.dataset.modelKey;
     const kinds = kindsFor(modelKey);
     const lookup = chainLookup(models);
@@ -2019,7 +2024,7 @@ function rememberSearch(q) {
 function setupConfigTools() {
   const form = $("#configForm"), search = $("#cfgSearch"), count = $("#cfgCount"), head = $("#cfgHead");
   if (!form || !search) return;
-  const fields = () => $$("#configForm label.field");
+  const fields = () => $$("#configForm .field");
   let timer = null;
   const paintRecent = () => {
     if (!head) return;
@@ -2143,8 +2148,13 @@ function renderConfig(values) {
       const restorable =
         p.default !== undefined &&
         (wide || type === "array" || type === "string" || type === "markdown");
+      // ★ 2026-12-09（用户实拍：选完模型又变回"跟随默认"）：
+      //   原来外层是 <label class="field">，而「恢复默认」按钮是它里面**第一个可标注控件**
+      //   ⇒ 按 HTML 规范，点击 label 上的非控件区域（菜单留白/帮助文字/字段标题）
+      //     会触发 label 激活 = 等价于点了「恢复默认」✗ ⇒ 每点一下就清空一次 ✗
+      //   改为 <div>：不再有 label 激活语义（样式只依赖 .field 类 ✓ 无副作用 ✓）
       return (
-        '<label class="field ' +
+        '<div class="field ' +
         (wide ? "wide" : "") +
         '" data-field="' + esc(key) +
         '"><span>' +
@@ -2156,7 +2166,7 @@ function renderConfig(values) {
         input +
         "<small>" +
         esc(config.help?.[key] || "") +
-        "</small></label>"
+        "</small></div>"
       );
     })
     .join("");
@@ -2182,7 +2192,7 @@ function renderConfig(values) {
   //     字段标题都算）⇒ 每点一下就把这条链路清空一次（提示"已恢复默认"）✗
   //   ⇒ 表现就是"选任何模型都还是跟随默认"✓
   //   这里只拦**非控件**点击的默认行为（真控件/按钮照常工作）✓
-  $$("#configForm label.field").forEach((field) => {
+  $$("#configForm .field").forEach((field) => {
     if (!field.querySelector("button.restore")) return;   // 没有「恢复默认」的字段无此问题
     field.addEventListener(
       "click",
@@ -2230,7 +2240,19 @@ function renderConfig(values) {
             val = ksm.type === "boolean" ? false
               : (ksm.type === "integer" || ksm.type === "number") ? 0 : "";
           }
-          const elx = document.querySelector('#configForm [data-key="' + k + '"], #configForm [data-field="' + k + '"]');
+          // ★ 2026-12-09（用户问"恢复默认按钮本身还好用吗"时实测发现）：
+          //   旧写法把两个选择器**合成一个** querySelector ✗
+          //   `#configForm [data-field=...]` 会先命中**字段容器**（.field 自己就带 data-field）
+          //   ⇒ 把值写到了 div 上（无效）⇒ 文本/提示词字段点「恢复默认」只弹提示、内容没变 ✗
+          //   （模型字段"看起来生效"只是因为成对清空了 *_models ⇒ 链跟着变空 ✓）
+          //   ⇒ 先按 data-key 找真正的控件；退路也只认 input/select/textarea ✓
+          const elx =
+            document.querySelector('#configForm [data-key="' + k + '"]') ||
+            document.querySelector(
+              '#configForm input[data-field="' + k + '"],' +
+              '#configForm select[data-field="' + k + '"],' +
+              '#configForm textarea[data-field="' + k + '"]',
+            );
           if (!elx) return;
           if (Array.isArray(val)) elx.value = val.join("\n");
           else if (elx.type === "checkbox") elx.checked = !!val;
@@ -3375,11 +3397,14 @@ $("#nameValue").oninput = saveDraft;
 $("#nameReason").oninput = saveDraft;
 $("#saveName").onclick = () =>
   guard(async () => {
+    // ★ 2026-12-09（全量点击审计发现）：改名表单的「原因」留空 ⇒ 后端 422（reason 必填）
+    //   ⇒ 用户以为"保存不了"✗。和事实编辑一致：默认给一句来源说明 ✓
+    const reason = ($("#nameReason").value || "").trim() || "WebUI 人工校对";
     await api("/names", {
       entity_id: selectedName.id,
-      name: $("#nameValue").value,
+      name: ($("#nameValue").value || "").trim(),
       revision: selectedName.revision,
-      reason: $("#nameReason").value,
+      reason,
     });
     $("#nameEditor").close();
     saveDraft();
