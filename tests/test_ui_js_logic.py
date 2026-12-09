@@ -326,15 +326,36 @@ def test_label_activation_guard_prevents_accidental_restore_default():
     守卫必须：① 只对带「恢复默认」的字段安装 ② 捕获阶段 ③ 只拦非控件点击
     """
     src = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    # ① 根本修复：字段容器不能是 <label>（label 激活会去点第一个可标注控件=恢复默认）
+    assert "'<div class=\"field '" in src, \
+        "配置字段容器必须用 <div> ✗（<label> 会把空白点击转成「点恢复默认」）"
+    assert '</small></div>' in src, "字段闭合必须是 </div> ✗"
+    # ② 纵深防御：守卫仍要限定范围 + 放过真控件 + 捕获阶段
     assert 'field.querySelector("button.restore")' in src, \
         "守卫没有限定到「带恢复默认的字段」✗（全量拦截会破坏点标题聚焦/开关）"
     assert 'target.closest("input, select, textarea, button, a")' in src, \
         "守卫必须放过真实控件 ✗（否则输入框/按钮会失效）"
-    assert "event.preventDefault()" in src
-    # 捕获阶段（第三个参数 true）：必须早于 label 的激活行为
-    guard = src[src.index('$$("#configForm label.field").forEach'):]
+    guard = src[src.index('$$("#configForm .field").forEach'):]
     guard = guard[: guard.index("});") + 3]
     assert "true," in guard, "守卫必须挂在捕获阶段 ✗（冒泡阶段拦不住 label 激活）"
+
+def test_restore_default_targets_the_control_not_the_field_container():
+    """★ 2026-12-09（用户问"恢复默认按钮还好用吗"时实测发现）
+
+    旧写法把两个选择器合成一个 `querySelector`：
+      `[data-key="k"], [data-field="k"]`
+    而**字段容器自己就带 data-field**，且在文档里更靠前 ⇒ 命中容器 ✗
+    ⇒ 把值写到 div 上（无效）⇒ 文本/提示词字段点「恢复默认」只弹提示、内容没变 ✗
+    （模型字段"看着生效"只是因为成对清空了 *_models ✓）
+
+    守卫：必须先按 data-key 找控件；退路只认 input/select/textarea。
+    """
+    src = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    assert """'#configForm [data-key="' + k + '"]'""" in src, \
+        "恢复默认必须优先按 data-key 找真正的控件 ✗"
+    assert '#configForm input[data-field="' + "" in src or \
+        "input[data-field=\"' + k + '\"" in src, \
+        "退路必须限定为表单控件 ✗（否则又会命中字段容器）"
 
 def test_stylesheet_is_versioned_and_box_scrolls_always():
     """★ 用户反馈"模型名不滚动"的两条真原因（2026-10-15）
