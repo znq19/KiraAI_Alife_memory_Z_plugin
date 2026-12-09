@@ -569,6 +569,14 @@ def enforce_limits(result, content_limit, reason_limit):
         raise ValueError("reason exceeds %d chars" % reason_limit)
 
 
+def lock_blocks_archive(row, patch):
+    """锁定的永久记忆不允许被**自动整理 / 模型动作**移出活跃。
+
+    用户手动操作（WebUI 的「移出活跃记忆」）不走这里 —— 人永远可以移出。
+    """
+    return bool((row or {}).get("locked")) and (patch or {}).get("active") is False
+
+
 def permanent_clusters(rows, threshold, size=5, cross_threshold=0.0):
     """Connected components of similar permanent memories (newest first).
 
@@ -2573,7 +2581,8 @@ class Engine:
         }
 
     async def tidy_permanents(
-        self, sid, job_id=None, force=False, ids=None, rebuild=False, auto=False
+        self, sid, job_id=None, force=False, ids=None, rebuild=False, auto=False,
+        manual=False,
     ):
         """整理永久记忆：逐条 keep / extract / archive / split（只归档不删除）✓
 
@@ -2634,6 +2643,10 @@ class Engine:
             0 if (force or over_pressure) else cfg.permanent_tidy_days,
             max(wanted, 1),
             ids,
+            # ★ 人工发起（WebUI「重新提取事实」）才允许处理锁定条目；
+            #   自动调度一律排除 ⇒ 锁定条目的内容也不会被模型改
+            False,
+            bool(manual),
         )
         if not candidates:
             self._note_tidy(sid, (
@@ -2688,6 +2701,8 @@ class Engine:
         return await self.apply_tidy(
             sid, candidates, aliases, names, output, job_id,
             force_remove=bool(rebuild),
+            # 人工发起（WebUI「重新提取事实」）才允许动锁定条目 ✓
+            manual=bool(manual),
         )
 
     async def auto_extract_lowest(
@@ -2750,7 +2765,7 @@ class Engine:
 
     async def apply_tidy(
         self, sid, candidates, aliases, names, output, job_id=None,
-        force_remove=False,
+        force_remove=False, manual=False,
     ):
         """执行整理结论：keep 顺手修正字段；其余一律归档（原文保留、可回滚）。
 
@@ -2759,7 +2774,7 @@ class Engine:
         """
         known = {row["id"] for row in candidates}
         by_id = {row["id"]: row for row in candidates}
-        items, applied, touched = [], 0, []
+        items, applied, touched, skipped_locked = [], 0, [], []
         skipped = 0
         seen_targets = set()
         for verdict in output.get("items", []):
@@ -2796,6 +2811,15 @@ class Engine:
             if verdict.get("importance"):
                 patch["importance"] = int(verdict["importance"])
             if action in ("extract", "archive", "split"):
+                # ★ 2026-12-09（用户要求）：锁定 = 不被自动整理移出活跃
+                #   candidates 已经过滤过 locked ✗ 但「指定 ids / force」路径仍可能命中 ✗
+                #   ⇒ 这里再兜一道，并且把原因写进明细（用户能看到"因为锁定而跳过"）✓
+                if not manual and lock_blocks_archive(row, {"active": False}):
+                    skipped_locked.append(record_id)
+                    logger.info(
+                        "[记忆·Z] 永久记忆已锁定，跳过自动整理：%s", record_id
+                    )
+                    continue
                 patch["active"] = False
             if action == "split" and verdict.get("keep_content"):
                 patch["summary"] = verdict["keep_content"]
@@ -2876,6 +2900,15 @@ class Engine:
             )
             touched.append(record_id)
             applied += 1 if action != "keep" else 0
+        if skipped_locked:
+            skipped_locked = list(dict.fromkeys(skipped_locked))
+            # 用调用方的 sid 记账（last_tidy_notes 是 {sid: 文本}）✓
+            self.last_tidy_notes[sid] = (
+                "已锁定 %d 条，未自动移出（可在卡片上解锁）" % len(skipped_locked)
+            )
+            logger.info(
+                "[记忆·Z] 本次整理跳过 %d 条已锁定的永久记忆", len(skipped_locked)
+            )
         if force_remove:
             # 模型可能不返回目标、或并发冲突导致 patch 没落到 active=False。
             # 强制路径最后逐条复查，必要就兜底归档，保证“下一条轮得到”。
@@ -2883,6 +2916,10 @@ class Engine:
                 record_id = row["id"]
                 fresh = await self.store.call("get", record_id)
                 if not fresh or not fresh.get("active"):
+                    continue
+                if not manual and lock_blocks_archive(fresh, {"active": False}):
+                    # 锁定条目不参与强制移出（用户手动移出仍然可以 ✓）
+                    skipped_locked.append(record_id)
                     continue
                 note = "[强制移出] 整理输出未移出该条，兜底归档"
                 await self.store.call(
@@ -2927,7 +2964,7 @@ class Engine:
             _wall = time.time()          # 墙钟 ✗ 给 queue_fact_merges 当 since 用（monotonic 不能比 ✓）
             try:
                 # ★ 每轮迭代**必须重置** ✗ 否则上一条的重提取状态会串到下一条 ✓
-                _force, _ids, _rebuild = False, None, False
+                _force, _ids, _rebuild, _manual = False, None, False, False
                 _protect_id = ""
                 _raw = (job.get("detail") or "").strip()
                 if _raw:
@@ -2938,6 +2975,7 @@ class Engine:
                         _ids = _d.get("ids") or None
                         # ★ 2026-09-19：完全重提取（本次不允许 keep ✓）只对单条有效 ✓
                         _rebuild = bool(_d.get("rebuild")) and bool(_ids)
+                        _manual = bool(_d.get("manual"))
                         # 刚写入的永久记忆：自动超限提取第一轮保护它。
                         _protect_id = str(_d.get("protect_id") or "")
                     except Exception:
@@ -2945,7 +2983,7 @@ class Engine:
                 before = await self.permanent_pressure(job["sid"], cfg)
                 applied = await self.tidy_permanents(
                     job["sid"], job["id"], force=_force, ids=_ids,
-                    rebuild=_rebuild,
+                    rebuild=_rebuild, manual=_manual,
                 )
                 after = await self.permanent_pressure(job["sid"], cfg)
                 auto_info = None
@@ -3079,6 +3117,12 @@ class Engine:
         rows = await self.store.call(
             "permanent_records", sid, all_sessions=global_scope
         )
+        # ★ 2026-12-09（用户要求）：锁定的永久记忆**不参与合并/去重**
+        #   （合并会把内容改写并吞掉别的条目 ⇒ 等于替用户改了内容 ✗）
+        locked_skipped = [r for r in rows if r.get("locked")]
+        if locked_skipped:
+            rows = [r for r in rows if not r.get("locked")]
+            report["locked_skipped"] = len(locked_skipped)
         report["permanent"] = len(rows)
         if len(rows) < 2:
             stats = await self.store.call("permanent_stats", sid)

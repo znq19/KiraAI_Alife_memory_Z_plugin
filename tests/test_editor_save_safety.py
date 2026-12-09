@@ -49,7 +49,8 @@ def test_forget_button_is_guarded():
     """同类隐患：编辑器已关（current=null）时点"不再过滤"会崩 ✗
     且**不能**把 undefined 当 false ⇒ 那会误改成"不过滤" ✗ ⇒ 应当直接不做事 ✓"""
     i = JS.index('$("#forget").onclick')
-    body = JS[i:i + 320]
+    # ★ 2026-12-09：锁定条目多了"二次确认"，窗口相应放大（断言不变 ✓）
+    body = JS[i:i + 640]
     assert "if (!current || !current.row) return;" in body, "forget 按钮没做空值守卫 ✗"
     assert "!current.row.active" in body, "守卫后仍要按原语义取反 ✓"
 

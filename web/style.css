@@ -450,6 +450,44 @@ main {
   border-top: 1px solid var(--line);
   padding-top: 12px;
 }
+/* ★ 2026-12-09：永久记忆锁定开关（卡片 / 详情共用；图标为内联 SVG，不用 emoji） */
+button.lock,
+.lock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+button.lock:hover,
+.lock-btn:hover {
+  border-color: var(--accent, #8b5cf6);
+  color: var(--text);
+}
+button.lock.is-locked,
+.lock-btn.is-locked {
+  border-color: var(--accent, #8b5cf6);
+  color: var(--accent, #8b5cf6);
+  background: color-mix(in srgb, var(--accent, #8b5cf6) 12%, transparent);
+}
+button.lock svg.ico,
+.lock-btn svg.ico {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: 0 0 auto;
+}
 .empty {
   text-align: center;
   padding: 65px 20px;

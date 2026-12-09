@@ -9,7 +9,6 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
-    ValidationError,
     field_validator,
     model_validator,
 )
@@ -724,7 +723,11 @@ class Edit(Strict):
     @model_validator(mode="after")
     def validate_patch(self):
         if self.kind == "record":
-            record_allowed = {"summary", "active", "deleted", "category", "importance"}
+            record_allowed = {
+                "summary", "active", "deleted", "category", "importance",
+                # ★ 2026-12-09：永久记忆锁定开关（前端卡片/详情用它）
+                "locked",
+            }
             if not set(self.patch) <= record_allowed:
                 bad = sorted(set(self.patch) - record_allowed)
                 raise ValueError("不支持编辑的字段：%s" % "、".join(bad))
@@ -762,6 +765,8 @@ class NewMemory(Strict):
     start: float | None = None
     end: float | None = None
     importance: int | None = Field(default=None, ge=1, le=10)
+    # ★ 2026-12-09：新建时就能锁定（用户要先锁再保存，免得被立即整理掉）
+    locked: bool = False
 
 
 class Job(Strict):
@@ -773,6 +778,9 @@ class Job(Strict):
     #   ⚠️ **只能对单条** ✗（必须带 ids ✓）—— 全局强制会把"本来好好的"事实
     #      也重写一遍 ✗（质量风险 ✓ 不只是 token ✓）⇒ /jobs 直接拦 ✓
     rebuild: bool = False
+    # ★ 2026-12-09：人工发起的整理（WebUI「重新提取事实」）⇒ 允许处理已锁定的条目
+    #   自动调度一律 manual=False ⇒ 锁定条目完全不参与（连内容都不会被改）
+    manual: bool = False
     # tidy 也允许手动排队：Bot 用 CorrectMemory(action=tidy) 触发，
     # 工作台的这个按钮走同一条链路。
     # ★ 2026-10-10（③）：补 `fact_merge` —— 失败任务要能手动「立即重试」✓

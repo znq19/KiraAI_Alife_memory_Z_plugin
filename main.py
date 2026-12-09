@@ -2033,7 +2033,10 @@ class AlifeMemoryPlugin(BasePlugin):
         except Exception as exc:  # 清理只是让老数据更好用，失败不影响任何功能
             logger.warning("[记忆·Z] 存量记录清理失败（下次启动会重试）：%s", exc)
 
-    async def queue_tidy_all(self, fallback_sid="", automatic=True, force=False, ids=None, rebuild: bool = False):
+    async def queue_tidy_all(
+        self, fallback_sid="", automatic=True, force=False, ids=None,
+        rebuild: bool = False, manual: bool = False,
+    ):
         """把所有有永久记忆的会话都排上整理（去重/提炼/归档都按归属会话执行）。
 
         `force=True` ⇒ **无视冷却** ✓（工作台"全部重新整理" / bot 指定 ✓）
@@ -2055,9 +2058,17 @@ class AlifeMemoryPlugin(BasePlugin):
         # 把 force / ids 塞进任务的 detail ✓（引擎会把 JSON 解出来 ✓）
         detail = ""
         # ★ 2026-09-19：`rebuild` 也必须进 detail ✗ 否则"单传 rebuild"会被**静默丢成普通整理** ✓
-        if force or ids or rebuild:
-            detail = json.dumps({"force": bool(force), "ids": list(ids or []), "rebuild": bool(rebuild)},
-                                ensure_ascii=False)
+        if force or ids or rebuild or manual:
+            detail = json.dumps(
+                {
+                    "force": bool(force),
+                    "ids": list(ids or []),
+                    "rebuild": bool(rebuild),
+                    # 人工发起 ⇒ 允许处理已锁定条目（自动调度一律不带这个键 ✓）
+                    "manual": bool(manual),
+                },
+                ensure_ascii=False,
+            )
         for owner in sorted(owners):
             await self.engine.enqueue("tidy", owner, automatic=automatic, detail=detail)
         return sorted(owners)
@@ -3750,7 +3761,10 @@ class AlifeMemoryPlugin(BasePlugin):
         # 注意：recall_scope=global 时这里看到的是**所有会话**的永久记忆，
         # 所以整理要按「归属会话」分别排队——否则膨胀在别的会话时，
         # 只清当前会话永远清不掉，每轮都会重新排队。
-        if cfg.permanent_tidy_enabled:
+        # ★ 2026-12-09：全部锁定 ⇒ 整理无论如何降不下来 ✗
+        #   那就不要再入队（否则每 10 分钟产生一个"无进展"空任务，只涨日志 ✓）
+        _all_locked = bool(perms) and all(row.get("locked") for row in perms)
+        if cfg.permanent_tidy_enabled and not _all_locked:
             perm_chars = sum(len(row.get("summary") or "") for row in perms)
             if len(perms) > cfg.permanent_cap or perm_chars > cfg.permanent_budget_chars:
                 for owner in sorted({row["sid"] for row in perms if row["sid"]}):
@@ -5202,6 +5216,13 @@ class AlifeMemoryPlugin(BasePlugin):
         existing = await self.store.call("find_permanent", value.sid, value.content)
         if existing:
             # An identical permanent memory is not stored twice; re-saving revives it.
+            # ★ 锁定的条目对模型只读（用户要求）：不自动复活，也不改任何字段
+            if existing.get("locked") and not existing["active"]:
+                return self.recall_result(event, {
+                    "ok": True,
+                    "covered_by": await self.store.call("short_id", existing["id"]),
+                    "note": "这条永久记忆已被用户锁定且当前不在活跃；锁定条目对模型只读，未自动恢复。",
+                })
             if not existing["active"]:
                 await self.store.call(
                     "edit",
@@ -5290,6 +5311,14 @@ class AlifeMemoryPlugin(BasePlugin):
         try:
             id = await self.store.call("real_id", id)  # 短码或全 id 都认
             row = await self.accessible(event, id)
+            # ★ 2026-12-09（用户要求）：锁定的永久记忆**不允许模型移出**
+            #   （后台整理误判会把它移出活跃 ⇒ 用户明确锁住的不该被自动/模型动作动到 ✗）
+            if row.get("locked"):
+                return self.recall_result(event, {
+                    "ok": False,
+                    "error": "memory_locked",
+                    "note": "这条永久记忆已被用户锁定，不会移出活跃；如确有必要，请让用户在面板上解锁后再操作。",
+                })
             await self.store.call(
                 "edit",
                 "record",
@@ -5386,7 +5415,9 @@ class AlifeMemoryPlugin(BasePlugin):
             "并带 revision（用你读到的那个版本号，避免覆盖别人的修改）。\n"
             "merge：把重复的多条合成一条，ids 给 2 条以上，content 给合并后的正文。\n"
             "delete：软删（进回收站，可还原）；restore：从回收站恢复。\n"
-            "archive：把记录移出活跃记忆（原文保留、可按 id 读回）。\n"
+            "archive：把记录移出活跃记忆（原文保留、可按 id 读回）。"
+            "被用户锁定的永久记忆对模型**只读**：update/archive/delete/restore 都不会生效"
+            "（返回 locked 列表），这不是错误，不要重试。\n"
             "refresh：从适配器重新拉取某实体的当前昵称。\n"
             "tidy：请系统整理永久记忆（不传 ids = 按保留度挑候选；"
             "传 ids = 这几条重新参与整理；force=true = 无视 14 天整理间隔整批重来）。"
@@ -5613,6 +5644,7 @@ class AlifeMemoryPlugin(BasePlugin):
                         }
                     )
                 done = []
+                locked_skipped = []
                 for value in real_ids:
                     # v2.18.66：`get_fact` **根本不存在** ✗（真跑会 AttributeError）
                     # ⇒ 事实走 facts_by_ids（带 include_deleted ⇒ 已撤回的也能编辑/还原 ✓）
@@ -5624,17 +5656,39 @@ class AlifeMemoryPlugin(BasePlugin):
                         row = await self.store.call("get", value, True)
                     if not row:
                         continue
+                    # ★ 2026-12-09（用户要求）：锁定的永久记忆对模型**完全只读**
+                    #   改内容 / 移出活跃 / 删除 / 还原 全部拒绝 —— 只有人能改、能删
+                    if kind == "record" and row.get("locked"):
+                        locked_skipped.append(await self.store.call("short_id", value))
+                        continue
                     await self.store.call(
                         "edit", kind, value, row["revision"], patch, reason
                     )
                     done.append(await self.store.call("short_id", value))
-                return self.recall_result(event, {"ok": True, "changed": done})
+                result = {"ok": True, "changed": done}
+                if locked_skipped:
+                    result["locked"] = locked_skipped
+                    result["note"] = (
+                        "这些永久记忆已被用户锁定，任何改动都不会生效；"
+                        "如需修改/移出，请让用户在面板上解锁后再操作。"
+                    )
+                return self.recall_result(event, result)
             if action != "update" or not real_ids or not isinstance(patch, dict):
                 return dump({"ok": False, "error": "invalid_edit"})
             value = real_ids[0]
             if revision is None:
                 return dump({"ok": False, "error": "revision_required"})
             await self.accessible(event, value)
+            # ★ 2026-12-09（用户要求）：锁定的永久记忆对模型**只读**（改内容也不行）
+            if kind == "record":
+                _cur = await self.store.call("get", value, True)
+                if _cur and _cur.get("locked"):
+                    return self.recall_result(event, {
+                        "ok": False,
+                        "error": "memory_locked",
+                        "locked": [await self.store.call("short_id", value)],
+                        "note": "这条永久记忆已被用户锁定，任何改动都不会生效；如需修改请让用户在面板上解锁。",
+                    })
             edit = Edit(
                 kind=kind,
                 target=value,
@@ -6178,7 +6232,12 @@ class AlifeMemoryPlugin(BasePlugin):
             if _pid not in pids:
                 pids.append(_pid)
                 # 日志写可读的提供商名（3.0 的 provider id 是 UUID ✗ 不能直接吐）
-                _pname_log = self._opaque_label(_name_of(_pid) or _pid, "未知提供商")
+                # ⚠️ 这里不能调用 _name_of：它定义在本函数后面（调用会 NameError ✗）
+                _pv_cfg = (providers.get(_pid) or {}) if isinstance(providers, dict) else {}
+                _pname_log = self._opaque_label(
+                    (_pv_cfg.get("name") if isinstance(_pv_cfg, dict) else None) or _pid,
+                    "未知提供商",
+                )
                 logger.info(
                     "[记忆·Z] 默认模型指向的提供商不在任何列表里 ⇒ 已补进下拉：%s",
                     _pname_log,
@@ -6609,6 +6668,8 @@ class AlifeMemoryPlugin(BasePlugin):
             start,
             end,
             value.importance if value.importance is not None else 8,
+            category=(value.category or "").strip(),
+            locked=1 if value.locked else 0,
         )
         # ★ 2026-09-27（用户方案）：写入时只入**一个**任务，内部串行 ✓
         #   链路：相似合并 → 整理（含提炼事实）→ 再合并 → 事实合并 ✓
@@ -6809,6 +6870,7 @@ class AlifeMemoryPlugin(BasePlugin):
                 force=value.force,
                 ids=(value.ids or None),
                 rebuild=bool(value.rebuild and value.ids),   # 只对单条生效 ✓
+                manual=bool(value.manual),                   # 人工 ⇒ 可处理锁定条目 ✓
             )
             return {
                 "id": "",
