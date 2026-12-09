@@ -2176,6 +2176,25 @@ function renderConfig(values) {
         saveDraft();
       }),
   );
+  // ★ 2026-12-09（用户实拍：设置里选完模型又变回"跟随默认"）：
+  //   字段外层是 <label class="field">，而「恢复默认」按钮是它里面**第一个可标注控件** ✗
+  //   ⇒ 浏览器会把 label 上的**非控件点击**当成"点击该控件"（菜单留白、帮助文字、
+  //     字段标题都算）⇒ 每点一下就把这条链路清空一次（提示"已恢复默认"）✗
+  //   ⇒ 表现就是"选任何模型都还是跟随默认"✓
+  //   这里只拦**非控件**点击的默认行为（真控件/按钮照常工作）✓
+  $$("#configForm label.field").forEach((field) => {
+    if (!field.querySelector("button.restore")) return;   // 没有「恢复默认」的字段无此问题
+    field.addEventListener(
+      "click",
+      (event) => {
+        const target = event.target;
+        if (!target || !target.closest) return;
+        if (target.closest("input, select, textarea, button, a")) return;
+        event.preventDefault();          // 不让 label 去"点"恢复默认
+      },
+      true,                              // 捕获阶段：要早于 label 的激活行为
+    );
+  });
   $$("#configForm [data-default]").forEach(
     (b) =>
       (b.onclick = (event) => {
