@@ -1482,8 +1482,9 @@ function renderRecord() {
     //   按钮留着只会点了得到"本次跳过"✗ ⇒ 冷归档时一并隐藏 ✓（卡片自带「冷归档 · 仅按ID可读」= 说明 ✓）
     // ★ 2026-12-09（用户定的规矩）：锁定只挡「自动/模型」；**人工**点单条提取仍然可以
     //   ⇒ 锁定时按钮照常显示，请求里带 manual=true（后端据此允许处理锁定条目）
+    //   ⚠️ 文案不要加"（人工）"：那是给用户的解释，放在按钮上反而像另一种功能（用户明确要求）✗
     re.classList.toggle("hide", !r.permanent || !!r.cold);
-    re.textContent = r.locked ? "重新提取事实（人工）" : "重新提取事实";
+    re.textContent = "重新提取事实";
     re.onclick = () =>
       guard(async () => {
         const mode = await askReextractMode();

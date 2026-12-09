@@ -287,6 +287,8 @@ def test_editor_exposes_record_fields():
     assert 'current.locked = false;' in js, "新建弹窗没有初始化锁定状态"
     assert "current.locked = !current.locked" in js, "新建弹窗的锁定按钮没有切换逻辑"
     assert 'locked: !!current.locked' in js, "新建保存时没带上锁定状态"
+    # 按钮文案不加"（人工）"：那是解释，不是另一种功能（用户明确要求）
+    assert "重新提取事实（人工）" not in js, "按钮文案不应带「（人工）」"
     assert 'data-rfield="locked"' not in js, "不应再保留独立的锁定复选框"
     # 图标不用 emoji
     assert "🔒" not in js and "🔓" not in js, "锁定图标还在用 emoji ✗"
