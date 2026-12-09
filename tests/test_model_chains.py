@@ -246,3 +246,73 @@ def test_schema_declares_chain_fields_as_multi_select():
         assert f[key]["type"] == "multi_select" and f[key].get("source") == "model", (
             "%s 必须是官方多选（对齐官方下拉 ✓）" % key)
         assert f[key].get("max_items") == 10
+
+
+def test_models_log_uses_readable_names_not_internal_ids(caplog):
+    """★ 2026-12-09（用户实拍）：/models 的清单日志不能写 `pid:32位哈希` ✗
+
+    3.0/3.4 的模型 id 是哈希 ⇒ 日志里一片鬼画符，用户完全无法核对
+    「面板里看到的是不是我在 KiraAI 里选的那个」✓
+    """
+    import logging
+
+    main = importlib.import_module("alife_chains.main")
+    uid_a = "6060c2645eac57b0a2b23fec1a0c1b85"
+    uid_b = "d9f6451955835b74e9a2656cdd56d"
+    kira_config = {
+        "providers": {
+            "8c6c9fa000ea": {
+                "name": "91vip",
+                "model_config_version": 2,
+                "model_config": {
+                    "llm": {
+                        uid_a: {"model_name": "gpt-5-nano-2025-08-07", "config": {}},
+                        uid_b: {"model_name": "gpt-5-nano", "config": {}},
+                    }
+                },
+            }
+        }
+    }
+    ctx = types.SimpleNamespace(
+        provider_mgr=types.SimpleNamespace(
+            kira_config=kira_config,
+            providers_config=kira_config["providers"],
+            get_model_info=lambda *a, **k: None,
+        ),
+        config={"models": {}},
+    )
+    plugin = main.AlifeMemoryPlugin(ctx, {"alife": {"enabled": True}})
+    plugin.ctx = ctx
+
+    class _Cfg:
+        def get_config(self, key, default=None):
+            return default
+    ctx.config = _Cfg()
+
+    with caplog.at_level(logging.INFO, logger="alife_memory_z"):
+        out = run(plugin.api_models())
+
+    names = [m["name"] for m in out["models"]]
+    assert "gpt-5-nano-2025-08-07" in names, names
+
+    logs = "\n".join(r.getMessage() for r in caplog.records)
+    line = next((l for l in logs.splitlines() if "模型下拉清单" in l), "")
+    assert line, "没有打模型清单日志（格式变了？）\n" + logs
+    assert uid_a not in line and uid_b not in line, "日志里仍有内部 id ✗\n" + line
+    assert "gpt-5-nano" in line, "日志里没有可读模型名 ✗\n" + line
+
+
+def test_opaque_label_keeps_normal_names_and_hides_ids():
+    """日志可读名：正常模型名必须原样保留，只把内部 id 换成占位。
+
+    （反例：按"长度 >22 且 4 个连字符"判断会把 gpt-5-nano-2025-08-07 这类
+      正常名字误判成 id ⇒ 日志变成"未命名模型"，比原来更糟 ✗）
+    """
+    main = importlib.import_module("alife_chains.main")
+    label = main.AlifeMemoryPlugin._opaque_label
+    for name in ("gpt-5-nano-2025-08-07", "gpt-4o-mini",
+                 "deepseek-chat-v3-0324-2025", "text-embedding-3-large"):
+        assert label(name, "占位") == name, name
+    assert label("6060c2645eac57b0a2b23fec1a0c1b85", "未命名模型") == "未命名模型"
+    assert label("13e2edf3-85f9-4a2b-8c1d-1234567890ab", "未命名模型") == "未命名模型"
+    assert label("", "占位") == "占位"

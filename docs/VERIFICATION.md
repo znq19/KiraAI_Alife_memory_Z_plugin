@@ -1,5 +1,20 @@
 # 验证记录
 
+## 2.23.1（2026-12-09）
+
+- 修复画像页「保存修改」必然 422：`storage.edit` 白名单补 `common_scope`（v2.22.25 契约新增，白名单漏同步）。
+- 作用域归一：非 common 清空 `common_scope`；common 下空值落 `world`。
+- 422 报错字段级中文（实体/事实内容/关系第 N 条…）；请求体错误不再吞成英文。
+- 校验只针对本次改动字段：历史遗留的非法关系不再阻塞无关编辑（主动改关系仍严格拒绝）。
+- 模型选择（前端）：未选中行的「＋」原来被当成"移除"⇒ 点它无效（表现：选什么都还是跟随默认）；改为按行状态判定，另补 `<select>` 缺选项同步与"恢复默认"后的闭包同步。
+- 日志：`模型下拉清单` / `默认模型/提供商补进下拉` / `模型链路失败/回退` / `JEV 回退链跳过` / `JEV 连接信息不完整` 改为「模型名 · 提供商」，不再输出 `pid:32位哈希`。
+- 新增 `tests/test_fact_edit_api.py`（11 条）+ 前端 `chainPickAction` 与日志守卫用例。
+- **真浏览器验证**（mock 面板 + 真 app.js）：点「＋」能加入、chip 显示模型、保存后服务端收到 `compress_models`/`compress_model`、恢复默认后再选正常。
+- KiraAI **3.4.2（最新）**：`1156 passed + 16 subtests`。
+- KiraAI **3.1.2（最低支持档）**：`1156 passed + 16 subtests`。
+- KiraAI **3.3.0**（steer 首个可用版本）：`test_fact_edit_api` / `test_injected_capture` / `test_model_chains` / `test_ui_js_logic` / `test_framework_symbol_contract` 共 59 条通过。
+- 版本矩阵说明：本次改动不涉及框架接口（只动 pydantic 契约、SQL 白名单、前端交互、日志格式）；3.2.0 与 3.1.2/3.3.0 的差异仅在 steer/on_tool_call 等未触及的接口，因此不再逐版本全量重跑。
+
 ## 2.23.0（2026-11-29）
 
 - records 增加 `source_kind=user|assistant|tool`、`tool_kind=read_external|read_self|action`；旧库自动迁移，旧记录按 role/工具前缀推断。

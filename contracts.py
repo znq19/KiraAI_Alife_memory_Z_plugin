@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 import json
+import re
 from typing import Annotated, Literal
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -81,6 +83,104 @@ def relation_issue(relation):
 # 保留字段是为了**旧配置仍能通过校验并继续生效**（extra="forbid" 不能直接删）。
 HIDDEN_SETTINGS = frozenset({"jev_base_url", "jev_api_key", "jev_model_name"})
 
+
+# 字段名 → 用户看得懂的名字（422 报错用；界面与提示说同一套话）
+FIELD_LABELS = {
+    "subject": "实体",
+    "content": "事实内容",
+    "reason": "原因",
+    "scenario": "适用场景",
+    "tags": "标签",
+    "relations": "关系",
+    "importance": "重要度",
+    "category": "分类",
+    "common_scope": "常识作用域",
+    "source_ids": "来源",
+    "summary": "内容",
+    "active": "在上下文",
+    "deleted": "删除标记",
+    "kind": "类型",
+    "target": "目标",
+    "patch": "改动",
+    "revision": "版本号",
+    "sid": "会话",
+    "name": "名字",
+    "entity_id": "实体",
+    "settings": "设置",
+}
+
+def format_field_error(error):
+    """把一条 pydantic 错误翻成「字段：原因」的中文（不暴露英文原文）。"""
+    loc = [str(x) for x in (error.get("loc") or ())]
+    field = loc[0] if loc else ""
+    label = FIELD_LABELS.get(field, field or "输入")
+    if field == "relations" and len(loc) > 1 and loc[1].isdigit():
+        label = "关系第 %d 条" % (int(loc[1]) + 1)
+    kind = str(error.get("type") or "")
+    # 局部变量别取名 ctx：契约测试会把源码里的上下文点号访问全部当成插件成员（会误报）
+    info = error.get("ctx") or {}
+    value = error.get("input", "")
+    if kind in ("string_too_short", "missing"):
+        detail = "不能为空"
+    elif kind == "string_too_long":
+        detail = "最多 %s 字（当前 %s 字）" % (
+            info.get("max_length", "?"),
+            len(str(value if value is not None else "")),
+        )
+    elif kind in ("too_short", "too_long"):
+        limit = info.get("min_length") if kind == "too_short" else info.get("max_length")
+        try:
+            count = len(value or [])
+        except TypeError:
+            count = "?"
+        detail = "%s %s 条（当前 %s 条）" % (
+            "至少" if kind == "too_short" else "最多", limit, count,
+        )
+    elif kind in ("greater_than_equal", "greater_than"):
+        detail = "不能小于 %s" % info.get("ge", info.get("gt", "?"))
+    elif kind in ("less_than_equal", "less_than"):
+        detail = "不能大于 %s" % info.get("le", info.get("lt", "?"))
+    elif kind in ("int_parsing", "int_type", "int_from_float"):
+        detail = "必须是整数"
+    elif kind in ("bool_type", "bool_parsing"):
+        detail = "必须是 true/false"
+    elif kind == "literal_error":
+        detail = "取值不在允许范围"
+    else:
+        # value_error 等：消息本身通常已是中文（例如关系谓词的提示）
+        detail = str(error.get("msg") or "输入不合法").strip()
+        if detail.startswith("Value error, "):
+            detail = detail[len("Value error, "):]
+        detail = {
+            "invalid fields": "包含不支持编辑的字段",
+            "empty patch": "没有任何改动",
+            "boolean required": "必须是 true/false",
+            "invalid summary": "内容不能为空且不超过 16000 字",
+        }.get(detail, detail)
+    if not re.search(r"[\u3400-\u9fff]", detail):
+        detail = "输入不合法" + ("（%s）" % detail if detail else "")
+    return "%s：%s" % (label, detail)
+
+def field_error_detail(exc, fallback="请检查输入"):
+    """把校验异常翻成一句可读中文；拿不到字段信息时用 fallback。"""
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            items = errors()
+        except Exception:
+            items = []
+        if items:
+            return format_field_error(items[0])
+    text = str(exc or "").strip()
+    if text and re.search(r"[\u3400-\u9fff]", text):
+        return text
+    # 存储层还有几条历史英文 ValueError：这里统一翻成用户话术 ✓
+    return {
+        "invalid editable fields": "包含不支持编辑的字段",
+        "only permanent memories can leave/rejoin context manually":
+            "只有常驻永久记忆才能手动移出/放回上下文",
+        "fact not found": "这条事实不存在（可能已被删除）",
+    }.get(text, fallback)
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
@@ -624,14 +724,10 @@ class Edit(Strict):
     @model_validator(mode="after")
     def validate_patch(self):
         if self.kind == "record":
-            if not set(self.patch) <= {
-                "summary",
-                "active",
-                "deleted",
-                "category",
-                "importance",
-            }:
-                raise ValueError("invalid fields")
+            record_allowed = {"summary", "active", "deleted", "category", "importance"}
+            if not set(self.patch) <= record_allowed:
+                bad = sorted(set(self.patch) - record_allowed)
+                raise ValueError("不支持编辑的字段：%s" % "、".join(bad))
             if "summary" in self.patch and (
                 not isinstance(self.patch["summary"], str)
                 or not self.patch["summary"].strip()
@@ -641,7 +737,8 @@ class Edit(Strict):
         else:
             allowed = set(Fact.model_fields) - {"source_ids"} | {"deleted"}
             if not set(self.patch) <= allowed:
-                raise ValueError("invalid fields")
+                bad = sorted(set(self.patch) - allowed)
+                raise ValueError("不支持编辑的字段：%s" % "、".join(bad))
         for k in ("active", "deleted"):
             if k in self.patch and type(self.patch[k]) is not bool:
                 raise ValueError("boolean required")
