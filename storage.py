@@ -305,7 +305,10 @@ class Store:
               position INTEGER NOT NULL, event_key TEXT UNIQUE, created REAL NOT NULL,
               importance INTEGER NOT NULL DEFAULT 0,
               source_kind TEXT NOT NULL DEFAULT '',
-              tool_kind TEXT NOT NULL DEFAULT '');
+              tool_kind TEXT NOT NULL DEFAULT '',
+              -- ★ 2026-12-09（用户要求）：锁定的永久记忆**不被自动整理/自动提取移出活跃**
+              --   只会被"人"手动移出（WebUI 按钮），模型侧一律拒绝 ✗
+              locked INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS record_context ON records(sid,active,deleted,level DESC,position);
             CREATE INDEX IF NOT EXISTS record_time ON records(level,start,end);
             CREATE TABLE IF NOT EXISTS edges (
@@ -466,6 +469,11 @@ class Store:
                 #   现在独立成块、独立执行 ✓（幂等 ✓）
                 db.execute(
                     "ALTER TABLE records ADD COLUMN speaker_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "locked" not in columns:
+                # 锁定的永久记忆不参与自动整理（旧库默认 0 = 未锁定 ✓ 行为不变 ✓）
+                db.execute(
+                    "ALTER TABLE records ADD COLUMN locked INTEGER NOT NULL DEFAULT 0"
                 )
             if "source_kind" not in columns:
                 db.execute(
@@ -2680,15 +2688,17 @@ class Store:
             self.bump(db)
             return archive_id
 
-    def memorize(self, sid, content, users, start, end, importance=8, category=""):
+    def memorize(
+        self, sid, content, users, start, end, importance=8, category="", locked=0
+    ):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._ensure_entities(db, sid, users)
             record_id = f"100-{int(start * 1000)}-{int(end * 1000)}-{uid()[:12]}"
             db.execute(
                 """INSERT INTO records(id,sid,role,level,start,end,summary,content,users,
-              permanent,position,created,importance,category,search_body)
-              VALUES (?,?,'assistant',100,?,?,?,?,?,1,0,?,?,?,?)""",
+              permanent,position,created,importance,category,search_body,locked)
+              VALUES (?,?,'assistant',100,?,?,?,?,?,1,0,?,?,?,?,?)""",
                 (
                     record_id,
                     sid,
@@ -2701,6 +2711,7 @@ class Store:
                     int(importance),
                     str(category or ""),
                     search_body_of(content),
+                    1 if locked else 0,
                 ),
             )
             self.bump(db)
@@ -2988,7 +2999,7 @@ class Store:
     def edit(self, kind, target, revision, patch, reason):
         table = "records" if kind == "record" else "facts"
         allowed = (
-            {"summary", "active", "deleted", "category", "importance"}
+            {"summary", "active", "deleted", "category", "importance", "locked"}
             if kind == "record"
             else {
                 "content",
@@ -3947,7 +3958,10 @@ class Store:
             return {"fact": self.row(full) if full else {"id": best_id}, "score": round(score, 3)}
         return None
 
-    def tidy_candidates(self, sid, days=14, limit=50, ids=None, all_sessions=False):
+    def tidy_candidates(
+        self, sid, days=14, limit=50, ids=None, all_sessions=False,
+        include_locked=False,
+    ):
         """按「保留度」从低到高挑永久记忆整理候选（零模型）。
 
         保留度 = 重要度 0.35 + 访问衰减 0.25 + 创建衰减 0.1 + 访问加成 ≤0.3，
@@ -3956,13 +3970,16 @@ class Store:
         """
         now = time.time()
         cutoff = now - max(0, int(days)) * 86400
+        # 锁定条目：自动模式完全排除（连类别/重要度都不改）；人工模式才允许
+        locked_clause = "" if include_locked else " AND locked=0"
         with self.connect() as db:
             if all_sessions:
                 rows = [
                     self.row(r)
                     for r in db.execute(
+                        # ★ 锁定的永久记忆不参与**自动**整理（人工"重新提取事实"传 True ✓）
                         "SELECT * FROM records WHERE permanent=1 AND deleted=0"
-                        " AND active=1 AND cold=0"
+                        " AND active=1 AND cold=0" + locked_clause
                     )
                 ]
             else:
@@ -3970,7 +3987,7 @@ class Store:
                     self.row(r)
                     for r in db.execute(
                         "SELECT * FROM records WHERE sid=? AND permanent=1 AND deleted=0"
-                        " AND active=1 AND cold=0",
+                        " AND active=1 AND cold=0" + locked_clause,
                         (sid,),
                     )
                 ]

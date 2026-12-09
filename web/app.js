@@ -833,7 +833,29 @@ async function loadArchives() {
               : r.active
                 ? "活跃记忆"
                 : "历史存档") +
-            '</small><button data-open="' +
+            "</small>" +
+            // ★ 2026-12-09（用户要求）：永久记忆卡片上的锁定开关
+            //   锁住 ⇒ 后台整理 / 模型都不会把它移出活跃（只有人能手动移出）
+            (r.permanent
+              ? '<button class="lock' +
+                (r.locked ? " is-locked" : "") +
+                '" data-lock="' +
+                esc(r.id) +
+                '" data-locked="' +
+                (r.locked ? "1" : "0") +
+                '" data-rev="' +
+                esc(String(r.revision || 1)) +
+                '" aria-pressed="' + (r.locked ? "true" : "false") +
+                '" title="' +
+                (r.locked
+                  ? "已锁定：后台整理与模型都不会修改它或移出活跃（点一下解锁）"
+                  : "锁定：后台整理与模型都不会修改它或移出活跃") +
+                '">' +
+                lockIcon(!!r.locked) +
+                "<span>" + (r.locked ? "已锁定" : "锁定") + "</span>" +
+                "</button>"
+              : "") +
+            '<button data-open="' +
             esc(r.id) +
             '">查看与编辑 ↗</button></footer></article>',
         )
@@ -841,6 +863,15 @@ async function loadArchives() {
     : empty("没有找到这段记忆");
   $$("[data-open]").forEach(
     (e) => (e.onclick = () => guard(() => openRecord(e.dataset.open))),
+  );
+  $$("[data-lock]").forEach(
+    (e) =>
+      (e.onclick = (ev) => {
+        ev.stopPropagation();
+        guard(() =>
+          toggleRecordLock(e.dataset.lock, e.dataset.locked !== "1", Number(e.dataset.rev)),
+        );
+      }),
   );
   $("#pageInfo").textContent =
     (total ? offset + 1 : 0) +
@@ -850,6 +881,97 @@ async function loadArchives() {
     total;
   $("#prev").disabled = offset === 0;
   $("#next").disabled = offset + 20 >= total;
+}
+// ★ 2026-12-09（用户要求）：锁定图标不用 emoji，改成与面板同风格的内联 SVG
+//   （emoji 在不同系统/字体下宽度与颜色都不可控 ✗ 面板其它图标都是描边风格 ✓）
+function lockIcon(locked) {
+  return (
+    '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/>' +
+    (locked
+      ? '<path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7"/>'
+      : '<path d="M8 10.5V7.8a4 4 0 0 1 7.7-1.5"/>') +
+    "</svg>"
+  );
+}
+
+// 永久记忆可编辑字段（类别 / 重要度）—— 后端 records 一直有这两列，
+// 但前端此前只在"事实"里给编辑框 ✗ ⇒ 永久记忆既不能分类也不能调重要度 ✓
+const RECORD_CATEGORIES = [
+  ["", "未分类"],
+  ["event", "日常经历"],
+  ["fact", "关键事实"],
+  ["preference", "偏好习惯"],
+  ["commitment", "约定任务"],
+  ["relationship", "人物关系"],
+  ["profile", "人物画像"],
+  ["resource", "资源线索"],
+  ["self", "自我认知"],
+  ["common", "常识/世界"],
+];
+
+function recordFieldsHtml(row) {
+  const cat = row ? String(row.category || "") : "";
+  const imp = row && row.importance ? Number(row.importance) : 8;
+  return [
+    '<label class="field"><span>类型</span><select data-rfield="category">' +
+      RECORD_CATEGORIES.map(
+        ([v, n]) =>
+          '<option value="' + v + '"' + (cat === v ? " selected" : "") + ">" + n + "</option>",
+      ).join("") +
+      "</select></label>",
+    '<label class="field"><span>重要度（1–10）</span><select data-rfield="importance">' +
+      Array.from({ length: 10 }, (_, i) => i + 1)
+        .map(
+          (n) =>
+            '<option value="' + n + '"' + (imp === n ? " selected" : "") + ">" + n +
+            // ★ 永久记忆**本来就是每轮常驻** ⇒ 不能照抄事实的"优先常驻"（会误导）✗
+            //   影响（① 预算不足时谁先被裁 ② 自动整理的挑选顺序）写在字段下方说明里，
+            //   选项本身不再加后缀（用户要求：不要每个数字都挂一句）✓
+            "</option>",
+        )
+        .join("") +
+      "</select></label>" +
+      '<small class="wide">永久记忆每轮都会进上下文；数值越高，' +
+      "超出预算时越晚被裁、被自动整理挑中的越靠后。</small>",
+  ].join("");
+}
+
+function recordFieldsPatch() {
+  const out = {};
+  $$("#recordFields [data-rfield]").forEach((e) => {
+    if (e.type === "checkbox") {
+      out[e.dataset.rfield] = !!e.checked;
+    } else {
+      out[e.dataset.rfield] =
+        e.dataset.rfield === "importance" ? Number(e.value) : e.value;
+    }
+  });
+  return out;
+}
+
+// ★ 2026-12-09（用户要求）：永久记忆锁定开关（卡片 / 详情共用）
+//   锁定只挡「自动整理 + 模型动作」；用户手动移出仍然允许（会二次确认）
+async function toggleRecordLock(id, locked, revision) {
+  await api("/edit", {
+    kind: "record",
+    target: id,
+    revision,
+    patch: { locked: !!locked },
+    reason: locked ? "WebUI 手动锁定永久记忆" : "WebUI 手动解锁永久记忆",
+  });
+  toast(
+    locked
+      ? "已锁定：后台整理与模型都不会再把它移出活跃记忆"
+      : "已解锁：这条会重新参与自动整理",
+  );
+  // 卡片与详情都刷新（详情打开时 current 是那条记录）
+  if (current && current.kind === "record" && current.row && current.row.id === id) {
+    current.row.locked = locked ? 1 : 0;
+    current.row.revision = (current.row.revision || 1) + 1;
+    renderRecord();
+  }
+  if (tab === "archives") await loadArchives();
 }
 let trashKind = "facts";
 let trashOffset = 0;
@@ -1260,7 +1382,11 @@ function renderRecord() {
   $("#editText").placeholder = r.summary
     ? ""
     : "这条没有摘要（卡片与列表会自动显示原文）…";
+  // ★ 2026-12-09：永久记忆也有类型/重要度（后端 records 一直有），补上编辑框
+  $("#recordFields").classList.remove("hide");
+  $("#recordFields").innerHTML = recordFieldsHtml(r);
   $("#factFields").classList.add("hide");
+  if ($("#saveEdit")) $("#saveEdit").textContent = "保存修改";
   $("#sources").classList.remove("hide");
   $("#sourceText").textContent =
     r.content +
@@ -1286,6 +1412,24 @@ function renderRecord() {
   );
   $("#forget").classList.toggle("hide", !r.permanent);
   $("#forget").textContent = r.active ? "移出活跃记忆" : "恢复到活跃记忆";
+  // ★ 2026-12-09（用户要求）：详情里也能锁定/解锁（与卡片同一个 API）
+  // 按钮写在 index.html 里（动态创建会在弹窗重渲染后丢失 ✗）
+  const lockBtn = $("#lockRecord");
+  if (lockBtn) {
+    lockBtn.classList.toggle("hide", !r.permanent);
+    lockBtn.classList.toggle("is-locked", !!r.locked);
+    lockBtn.setAttribute("aria-pressed", r.locked ? "true" : "false");
+    lockBtn.innerHTML =
+      lockIcon(!!r.locked) +
+      "<span class=\"lock-tx\">" +
+      (r.locked ? "已锁定（不会被自动整理修改或移出）" : "锁定：禁止自动修改/移出") +
+      "</span>";
+    lockBtn.title = r.locked
+      ? "点一下解除锁定，之后会重新参与自动整理"
+      : "锁定后，后台整理与模型都不会把它移出活跃记忆";
+    lockBtn.onclick = () =>
+      guard(() => toggleRecordLock(r.id, !r.locked, r.revision));
+  }
   // v2.18.19：**常驻的永久记忆**多给一个按钮 ✓ —— 无视 14 天冷却，只对这一条重跑整理 ✓
   // 用途：用户觉得不准、或想再提取一次事实 ✓（整理动作里含 extract=用 facts 提炼 ✓）
   // 按钮**动态创建** ✗ 不动 HTML ✓（避免改 HTML 结构 ✓ 与工具步开关同一套做法 ✓）
@@ -1336,7 +1480,11 @@ function renderRecord() {
   if (re) {
     // ★ 2026-09-19（用户实测）：冷归档不参与整理（引擎侧 cold=0 才可整理 ✓）
     //   按钮留着只会点了得到"本次跳过"✗ ⇒ 冷归档时一并隐藏 ✓（卡片自带「冷归档 · 仅按ID可读」= 说明 ✓）
+    // ★ 2026-12-09（用户定的规矩）：锁定只挡「自动/模型」；**人工**点单条提取仍然可以
+    //   ⇒ 锁定时按钮照常显示，请求里带 manual=true（后端据此允许处理锁定条目）
+    //   ⚠️ 文案不要加"（人工）"：那是给用户的解释，放在按钮上反而像另一种功能（用户明确要求）✗
     re.classList.toggle("hide", !r.permanent || !!r.cold);
+    re.textContent = "重新提取事实";
     re.onclick = () =>
       guard(async () => {
         const mode = await askReextractMode();
@@ -1347,6 +1495,7 @@ function renderRecord() {
           force: true,                 // 无视冷却 ✓
           ids: [r.id],                 // 只这一条 ✓
           rebuild: mode === "rebuild", // 完全重新提取 ⇒ 本次不允许 keep ✓
+          manual: true,                // ★ 人工发起 ⇒ 允许处理已锁定条目（自动调度不允许）
         });
         toast(
           mode === "rebuild"
@@ -1386,6 +1535,7 @@ async function openFact(row) {
   //   且它的 onclick 仍是 record 分支的闭包 ⇒ 点了会发错 job ✗（这里统一收起 ✓）
   const reextractEl = $("#reextract");
   if (reextractEl) reextractEl.classList.add("hide");
+  $("#recordFields").classList.add("hide");
   $("#factFields").classList.remove("hide");
   $("#factFields").innerHTML = [
     "subject",
@@ -1517,9 +1667,44 @@ function newMemory() {
     '"></label>';
   $("#editLabel").textContent = "值得长久记住的事";
   $("#editText").value = "";
+  // 新建不是"修改" => 按钮文案跟着走（编辑态在 renderRecord 里恢复 ✓）
+  if ($("#saveEdit")) $("#saveEdit").textContent = "保存";
+  // ★ 2026-12-09（用户要求）：新建时就能选类型/重要度/**先锁定**（免得刚保存就被整理走）
+  $("#recordFields").classList.remove("hide");
+  $("#recordFields").innerHTML = recordFieldsHtml(null);
+  // 新建默认不锁；用底部那个"锁定"按钮切换（与编辑界面同一个控件 ✓ 不要两套 ✗）
+  current.locked = false;
   $("#factFields").classList.add("hide");
   $("#sources").classList.add("hide");
   $("#forget").classList.add("hide");
+  // ★ 2026-12-09（用户要求）：新建也统一用「锁定」按钮，不再另放一个复选框
+  //   （两个控件表达同一件事，用户会不知道该点哪个 ✗）
+  const nb = $("#lockRecord");
+  if (nb) {
+    nb.classList.remove("hide");
+    nb.classList.toggle("is-locked", !!current.locked);
+    nb.setAttribute("aria-pressed", current.locked ? "true" : "false");
+    nb.innerHTML =
+      lockIcon(!!current.locked) +
+      '<span class="lock-tx">' +
+      (current.locked ? "已锁定（保存后也不会被自动整理改动）" : "锁定：禁止自动修改/移出") +
+      "</span>";
+    nb.onclick = () =>
+      guard(async () => {
+        if (current?.kind === "new") {
+          current.locked = !current.locked;
+          nb.classList.toggle("is-locked", current.locked);
+          nb.setAttribute("aria-pressed", current.locked ? "true" : "false");
+          nb.innerHTML =
+            lockIcon(current.locked) +
+            '<span class="lock-tx">' +
+            (current.locked ? "已锁定（保存后也不会被自动整理改动）" : "锁定：禁止自动修改/移出") +
+            "</span>";
+          return;
+        }
+        await toggleRecordLock(current.row.id, !current.row.locked, current.row.revision);
+      });
+  }
   // ★ 2026-09-29（用户实测）：#reextract 由 renderRecord **动态创建** ⇒ openFact/newMemory
   //   此前完全不碰它 ✗ ⇒ 先开过常驻永久记录、再看事实/新增，按钮会残留，
   //   且它的 onclick 仍是 record 分支的闭包 ⇒ 点了会发错 job ✗（这里统一收起 ✓）
@@ -1530,15 +1715,19 @@ function newMemory() {
 }
 async function saveEdit(extra) {
   if (current.kind === "new") {
+    const extraFields = recordFieldsPatch();
     await api("/memory", {
       sid: $("#newSid").value,
       content: $("#editText").value,
+      category: extraFields.category || "",
+      importance: Number(extraFields.importance) || 8,
+      locked: !!current.locked,
     });
   } else {
     let patch =
       extra ||
       (current.kind === "record"
-        ? { summary: $("#editText").value }
+        ? { summary: $("#editText").value, ...recordFieldsPatch() }
         : { content: $("#editText").value, ...factPatch() });
     if (current.kind === "fact" && !extra) {
       patch.tags = patch.tags.split("\n").filter(Boolean);
@@ -2704,10 +2893,13 @@ $("#saveEdit").onclick = () =>
     }
   });
 $("#forget").onclick = () =>
-  // ★ 2026-10-11（同类隐患排查）：编辑器已关（current=null）时点它会**崩** ✗
-  //   且不能把 undefined 当 false ⇒ 那会**误把这条记忆改成"不过滤"** ✗ ⇒ 直接不做事 ✓
+  // 编辑器已关（current=null）时点它会崩 ⇒ 先守卫；不能把 undefined 当 false ✗
   guard(() => {
     if (!current || !current.row) return;
+    // 锁定的条目：人仍可移出，但先确认一次（锁只挡自动整理与模型 ✓）
+    if (current.row.locked && current.row.active &&
+        !confirm("这条永久记忆已锁定（后台整理和模型都不会移出它）。\n确定要手动移出吗？")
+    ) return;
     return saveEdit({ active: !current.row.active });
   });
 $("#delete").onclick = () => $("#deleteConfirm").classList.remove("hide");
