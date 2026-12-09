@@ -357,6 +357,18 @@ def test_restore_default_targets_the_control_not_the_field_container():
         "input[data-field=\"' + k + '\"" in src, \
         "退路必须限定为表单控件 ✗（否则又会命中字段容器）"
 
+def test_name_edit_sends_a_default_reason():
+    """★ 2026-12-09（全量点击审计发现）：改名表单「原因」留空 ⇒ 后端 422（reason 必填）
+
+    用户会以为"改不了名字"。与事实编辑一致：留空时补一句来源说明。
+    """
+    src = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    idx = src.index('$("#saveName").onclick')
+    block = src[idx: idx + 700]
+    assert "WebUI 人工校对" in block, \
+        "改名保存没有给空原因兜底 ✗（留空会被后端 422 拒绝）"
+    assert "reason," in block or "reason:" in block, "改名请求没带 reason ✗"
+
 def test_stylesheet_is_versioned_and_box_scrolls_always():
     """★ 用户反馈"模型名不滚动"的两条真原因（2026-10-15）
 

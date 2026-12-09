@@ -3397,11 +3397,14 @@ $("#nameValue").oninput = saveDraft;
 $("#nameReason").oninput = saveDraft;
 $("#saveName").onclick = () =>
   guard(async () => {
+    // ★ 2026-12-09（全量点击审计发现）：改名表单的「原因」留空 ⇒ 后端 422（reason 必填）
+    //   ⇒ 用户以为"保存不了"✗。和事实编辑一致：默认给一句来源说明 ✓
+    const reason = ($("#nameReason").value || "").trim() || "WebUI 人工校对";
     await api("/names", {
       entity_id: selectedName.id,
-      name: $("#nameValue").value,
+      name: ($("#nameValue").value || "").trim(),
       revision: selectedName.revision,
-      reason: $("#nameReason").value,
+      reason,
     });
     $("#nameEditor").close();
     saveDraft();
