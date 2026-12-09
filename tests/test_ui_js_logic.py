@@ -316,6 +316,26 @@ def test_source_guards_for_the_three_restore_default_bugs():
         "草稿又在覆盖 revision ✗ ⇒ 一次保存失败后会永久 409（用户报的\"保存失败\" ✓）"
 
 
+def test_label_activation_guard_prevents_accidental_restore_default():
+    """★ 2026-12-09（用户实拍）：选完模型又变回"跟随默认"
+
+    设置项是 `<label class="field">`，而「恢复默认」是它里面**第一个可标注控件**
+    ⇒ 浏览器把 label 上的非控件点击（菜单留白 / 帮助文字 / 字段标题）当成
+    "点击该控件" ⇒ 每点一下就把链路清空一次 ✗
+
+    守卫必须：① 只对带「恢复默认」的字段安装 ② 捕获阶段 ③ 只拦非控件点击
+    """
+    src = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    assert 'field.querySelector("button.restore")' in src, \
+        "守卫没有限定到「带恢复默认的字段」✗（全量拦截会破坏点标题聚焦/开关）"
+    assert 'target.closest("input, select, textarea, button, a")' in src, \
+        "守卫必须放过真实控件 ✗（否则输入框/按钮会失效）"
+    assert "event.preventDefault()" in src
+    # 捕获阶段（第三个参数 true）：必须早于 label 的激活行为
+    guard = src[src.index('$$("#configForm label.field").forEach'):]
+    guard = guard[: guard.index("});") + 3]
+    assert "true," in guard, "守卫必须挂在捕获阶段 ✗（冒泡阶段拦不住 label 激活）"
+
 def test_stylesheet_is_versioned_and_box_scrolls_always():
     """★ 用户反馈"模型名不滚动"的两条真原因（2026-10-15）
 
