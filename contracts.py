@@ -317,6 +317,8 @@ class ArchiveCleanup(Strict):
 
     apply: bool = False
     id: str = Field(default="", max_length=200)
+    # 预览得到的新摘要；apply 时原样写入（避免二次模型调用 + 预览/落库不一致）
+    summary: str = Field(default="", max_length=16000)
 
 
 class ArchiveClean(Strict):

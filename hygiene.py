@@ -139,6 +139,13 @@ _SHE_REFUSAL = re.compile(
     + r"(?:" + _REFUSAL_VERB + _ACTION + r"|" + _SOFT_VERB + r")"
 )
 _DIRECT_SOFT = re.compile(r"^\s*(?:这个|这|此)?\s*(?:" + _SOFT_VERB + r")")
+# Explicitly names the assistant (safe to drop even when the fact was
+# misattributed to another subject / mixed sources).
+_EXPLICIT_ASSISTANT_REFUSAL = re.compile(
+    r"(?:助手|bot|机器人|AI|assistant)" + _SPEECH + _THIS
+    + r"(?:" + _REFUSAL_VERB + r"|" + _SOFT_VERB + r")",
+    re.IGNORECASE,
+)
 _APOLOGY_REFUSAL = re.compile(
     r"(?:抱歉|对不起|不好意思)[^。！？\n]{0,24}"
     r"(?:做不了|做不到|帮不了|不合适|"
@@ -220,12 +227,13 @@ def is_ooc_fact(fact, sources_all_assistant=False):
     if not content:
         return False
     is_self = subject == "self" or is_self_alias(subject)
-    assistant_context = is_self or sources_all_assistant
-    if assistant_context:
+    if is_self or sources_all_assistant:
         return is_ooc_refusal_text(content, assistant_context=True)
-    # Other subject + mixed sources: only unambiguous first-person/imperative
-    # assistant refusal syntax may be dropped automatically.
-    return is_ooc_refusal_text(content, assistant_context=False)
+    # Other subject + mixed sources: never auto-drop first-person "我拒绝…"
+    # (could be a genuine user fact).  Only text that explicitly names the
+    # assistant as the refuser is unambiguous; everything else goes to the
+    # grey-zone audit review.
+    return bool(_EXPLICIT_ASSISTANT_REFUSAL.search(content))
 
 
 def split_ooc_sentences(text):

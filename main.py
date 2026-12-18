@@ -1109,6 +1109,8 @@ class AlifeMemoryPlugin(BasePlugin):
                             for item in snap["errors"]
                         )
                     await self.store.call("canonicalize_identity", adapters)
+                # 迁移导入的存量事实同样做一次身份/标签/关系规范化（幂等）
+                await self._hygiene_normalize_pass()
                 await self.store.call("set_legacy_migrated_at", time.time())
                 self.migration_blocked = False
                 skipped = len(seen_errors)
@@ -1181,6 +1183,28 @@ class AlifeMemoryPlugin(BasePlugin):
         logger.info("[记忆·Z] 配置已迁移到新默认值：%s", "、".join(changed))
         self._build_aux()
         return changed
+
+    async def _hygiene_normalize_pass(self):
+        """Idempotent identity/tag/relation cleanup; used at startup and after legacy import."""
+        extra_self = []
+        try:
+            state_self_id = str(
+                await self.store.call("get_state", "self_id") or ""
+            ).strip()
+            if state_self_id:
+                extra_self.append(state_self_id)
+        except Exception:
+            pass
+        try:
+            persona = await self.ctx.persona_mgr.get_persona()
+            persona_name = str(getattr(persona, "name", "") or "").strip()
+            if persona_name:
+                extra_self.append(persona_name)
+        except Exception:
+            pass
+        norm = await self.store.call("normalize_fact_subjects", extra_self)
+        fields = await self.store.call("normalize_fact_fields")
+        return norm, fields
 
     async def _rescan_duplicates_after_identity(self):
         """One-shot after identity repair: flag same-subject duplicates per session."""
@@ -1272,24 +1296,7 @@ class AlifeMemoryPlugin(BasePlugin):
         self._identity_rescan_sessions = []
         try:
             if str(await self.store.call("get_state", "hygiene_v1") or "") != "1":
-                extra_self = []
-                try:
-                    state_self_id = str(
-                        await self.store.call("get_state", "self_id") or ""
-                    ).strip()
-                    if state_self_id:
-                        extra_self.append(state_self_id)
-                except Exception:
-                    pass
-                try:
-                    persona = await self.ctx.persona_mgr.get_persona()
-                    persona_name = str(getattr(persona, "name", "") or "").strip()
-                    if persona_name:
-                        extra_self.append(persona_name)
-                except Exception:
-                    pass
-                norm = await self.store.call("normalize_fact_subjects", extra_self)
-                fields = await self.store.call("normalize_fact_fields")
+                norm, fields = await self._hygiene_normalize_pass()
                 await self.store.call("set_state", "hygiene_v1", "1")
                 self._identity_rescan_sessions = list(norm.get("sessions") or [])
                 if norm.get("facts") or norm.get("relations"):
@@ -3005,7 +3012,11 @@ class AlifeMemoryPlugin(BasePlugin):
             # ⚠️ `revision` **必须留着** ✗✓ —— 用户提醒"别忘了 bot 的全编辑能力" ✓
             #   改名工具签名是 `correct_name(entity_id, name, revision, reason)` ✓
             #   ⇒ 没有 revision，bot 就**改不了名** ✓（乐观并发令牌 ✓）
-            item = {"i": row["id"], "n": row["name"], "r": int(row["revision"] or 0)}
+            item = {
+                "i": row["id"],
+                "n": llm_entity_name(row["id"], row["name"]),
+                "r": int(row["revision"] or 0),
+            }
             # ★ 2026-09-18：曾用名**只在真换过时**给 ✓ 并带**绝对日期** ✓
             #   （`observed` 是内部时间戳 ✗ ⇒ 换成人能读的 date ✓ 用户要求 ✓）
             olds = {}
@@ -7082,12 +7093,26 @@ class AlifeMemoryPlugin(BasePlugin):
 
     @register.api(method="POST", path="/maintenance/ooc/archives/rewrite", auth=True)
     async def api_ooc_archive_rewrite(self, request: Request):
-        """预览/应用混合 L1+ 摘要重写（只删失态句，版本可恢复）。"""
+        """预览/应用混合 L1+ 摘要重写（只删失态句，版本可恢复）。
+
+        预览调用压缩模型返回 old/new；应用直接写回预览确认过的 summary，
+        不再二次调用模型（省 token 且保证所见即所得）。
+        """
         value = await self.body(request, ArchiveCleanup)
         try:
-            return await self.engine.rewrite_mixed_archive(
-                str(value.id or "").strip(), preview=not value.apply
+            if not value.apply:
+                return await self.engine.rewrite_mixed_archive("", preview=True)
+            if not str(value.id or "").strip() or not str(value.summary or "").strip():
+                raise ValueError("archive id/summary required")
+            changed = await self.store.call(
+                "rewrite_archive_summary", str(value.id).strip(), value.summary
             )
+            return {
+                "ok": True,
+                "id": str(value.id).strip(),
+                "new": value.summary,
+                "changed": bool(changed),
+            }
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 

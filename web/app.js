@@ -3428,11 +3428,12 @@ $("#oocArchiveClean").onclick = () =>
       if (!confirm(
         "混合摘要重写预览（只删失态句，其余信息不应变化）：\n\n" +
         "原文：" + preview.old + "\n\n改后：" + preview.new +
-        "\n\n写入？旧摘要会留版本可恢复（写入时会再调用一次压缩模型复核）。"
+        "\n\n写入？旧摘要会留版本可恢复（直接写回这份预览，不再调用模型）。"
       )) return;
       const res = await api("/maintenance/ooc/archives/rewrite", {
         apply: true,
         id: preview.id,
+        summary: preview.new,
       });
       $("#oocHint").textContent = res.changed
         ? "已重写混合摘要（旧版本可恢复）"

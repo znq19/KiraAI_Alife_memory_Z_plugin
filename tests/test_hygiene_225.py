@@ -112,6 +112,18 @@ class TestHygieneText:
             if not text.startswith("小明"):
                 assert not h.is_ooc_refusal_text(text, assistant_context=True), text
 
+    def test_non_self_mixed_sources_do_not_drop_user_first_person_refusal(self):
+        fact = {"subject": "qq:u", "content": "我拒绝帮小明写作业"}
+        assert not h.is_ooc_fact(fact, sources_all_assistant=False)
+        assert h.is_ooc_fact(
+            {"subject": "qq:u", "content": "助手拒绝帮小明写作业"},
+            sources_all_assistant=False,
+        )
+        assert h.is_ooc_fact(
+            {"subject": "self", "content": "我拒绝写某类内容"},
+            sources_all_assistant=False,
+        )
+
     def test_tag_and_relation_caps(self):
         assert h.normalize_tags(["a", "A", " b ", "", None] + list("cdefghijklmn")) == [
             "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"

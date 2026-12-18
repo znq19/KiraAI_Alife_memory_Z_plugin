@@ -10,7 +10,7 @@
     //     · 不一致 ⇒ 用真实版本强刷一次（同版本只刷一次，避免死循环 ✓）
     (function () {
       var PID = "alife_memory_z";
-      var BAKED = "2.24.0";
+      var BAKED = "2.25.0";
       try {
         var xhr = new XMLHttpRequest();
         xhr.open("GET", "/api/plugin/" + PID + "/status", false);   // 同步：几毫秒，换取"立刻正确"

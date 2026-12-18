@@ -3246,18 +3246,26 @@ class Store:
                 ).fetchone()
                 if not cur:
                     continue
+                # 事务内用当前行重新判定（防预览后有人刚改过内容/主体被误删）
+                live = self.row(cur)
+                sources = live.get("sources") or []
+                all_bot = bool(sources) and all(
+                    source_roles.get(s) == "assistant" for s in sources
+                )
+                if not hygiene.is_ooc_fact(live, sources_all_assistant=all_bot):
+                    continue
                 db.execute(
                     "INSERT INTO versions(kind,target,snapshot,reason,created) VALUES ('fact',?,?,?,?)",
                     (
-                        fact["id"],
-                        dump(fact),
+                        live["id"],
+                        dump(live),
                         "失态过滤：安全对齐残留（清理）",
                         time.time(),
                     ),
                 )
                 db.execute(
                     "UPDATE facts SET deleted=1,merge_pending=0,revision=revision+1 WHERE id=?",
-                    (fact["id"],),
+                    (live["id"],),
                 )
                 removed_facts += 1
             removed_archives = 0
@@ -3267,20 +3275,24 @@ class Store:
                 ).fetchone()
                 if not cur:
                     continue
+                live = {k: cur[k] for k in cur.keys()}
+                verdict = hygiene.classify_archive_summary(live.get("summary") or "")
+                if not (verdict["ooc"] and verdict["pure"]):
+                    continue
                 db.execute(
                     "INSERT INTO versions(kind,target,snapshot,reason,created) VALUES ('record',?,?,?,?)",
                     (
-                        row["id"],
-                        dump({k: cur[k] for k in cur.keys()}),
+                        live["id"],
+                        dump(live),
                         "失态过滤：纯失态摘要（清理）",
                         time.time(),
                     ),
                 )
                 db.execute(
                     "UPDATE records SET deleted=1,revision=revision+1 WHERE id=?",
-                    (row["id"],),
+                    (live["id"],),
                 )
-                self._orphan_facts(db, row["id"])
+                self._orphan_facts(db, live["id"])
                 removed_archives += 1
             if removed_facts or removed_archives:
                 self.bump(db)

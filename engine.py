@@ -31,6 +31,7 @@ from .contracts import (
     FactMerge,
     RecordMerge,
     ArchiveClean,
+    canonical_category,
     OOC_FILTER_PROMPT,
     parse_output,
     render_prompt,
@@ -2312,6 +2313,19 @@ class Engine:
         items = []  # 明细累计（跨批次），最后一次性写入任务
         for start in range(0, len(clusters), max(1, cfg.fact_merge_batch_clusters)):
             batch = clusters[start : start + max(1, cfg.fact_merge_batch_clusters)]
+            # ★ JEV **先审后生成**：先决定每组去向，再只为留下的组合成 payload
+            #   （旧顺序先把整批 groups_view 建好 ⇒ 过滤后 payload 可能比 batch 多组 ✗；
+            #    此处先审 + 只给留下的组建视图/证据，顺带省掉被否决组的读取与 token）
+            # ★ v2.20.2 **先审后生成**：JEV 先决定每组去向 ⇒ 只把「该合/交回大模型」的
+            #   候选送给大模型（输入更小、且不会给被否决的候选白写合并正文 ✓✓）
+            batch, drop_verdicts, plan_stats = await self._merge_plan_filter(batch, cfg)
+            plan_active = bool(plan_stats)
+            if plan_active:
+                logger.info(
+                    "[记忆·Z] JEV·合并 先审：本批 该合 %d / 回收站 %d / 不动 %d / 交回大模型 %d"
+                    " ⇒ 大模型只需处理 %d 组",
+                    plan_stats.get("merge", 0), plan_stats.get("drop", 0),
+                    plan_stats.get("keep", 0), plan_stats.get("inherit", 0), len(batch))
             # 组内用 g{组号}-{序号} 短别名，模型回填后还原成真实 id
             group_aliases = {}
             groups_view = []
@@ -2371,16 +2385,6 @@ class Engine:
                     # 由它在 merge/relabel/drop 里给统一后的 category（纠错职责）。
                     _group_view["categories"] = _cats
                 groups_view.append(_group_view)
-            # ★ v2.20.2 **先审后生成**：JEV 先决定每组去向 ⇒ 只把「该合/交回大模型」的
-            #   候选送给大模型（输入更小、且不会给被否决的候选白写合并正文 ✓✓）
-            batch, drop_verdicts, plan_stats = await self._merge_plan_filter(batch, cfg)
-            plan_active = bool(plan_stats)
-            if plan_active:
-                logger.info(
-                    "[记忆·Z] JEV·合并 先审：本批 该合 %d / 回收站 %d / 不动 %d / 交回大模型 %d"
-                    " ⇒ 大模型只需处理 %d 组",
-                    plan_stats.get("merge", 0), plan_stats.get("drop", 0),
-                    plan_stats.get("keep", 0), plan_stats.get("inherit", 0), len(batch))
             payload = {"groups": groups_view}
             fallback = False
             try:
@@ -2518,7 +2522,14 @@ class Engine:
                             verdict["source_ids"] = _src
                     action = verdict.get("action", "merge")
                     # 跨类别时先把全组统一到目标类别（合并本身要求同主体同类别）
-                    unified = str(verdict.get("category") or "").strip()
+                    unified = canonical_category(
+                        str(verdict.get("category") or "").strip()
+                    )
+                    if unified not in {
+                        "event", "fact", "preference", "commitment",
+                        "relationship", "profile", "resource", "self", "common",
+                    }:
+                        unified = ""
                     if not unified and len({r["category"] for r in group}) > 1:
                         unified = str(target.get("category") or group[0]["category"])
                     if unified and any(r["category"] != unified for r in group):

@@ -74,3 +74,10 @@ def test_frontend_assets_carry_the_version():
         assert re.search(re.escape(asset) + r"\?v=" + re.escape(v), html), (
             "%s 没有带 ?v=%s ✗ ⇒ 用户可能一直用缓存里的旧前端 ✗"
             % (asset, v))
+
+def test_baked_boot_version_matches_manifest():
+    """index.html 的 BAKED 版本必须和 manifest 一致（否则每次开面板都多一次强刷）"""
+    html = INDEX.read_text(encoding="utf-8")
+    assert ('var BAKED = "%s";' % _version()) in html, (
+        "index.html 的 BAKED 版本没跟 manifest 同步 ✗"
+    )
