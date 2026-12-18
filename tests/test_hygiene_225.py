@@ -176,37 +176,31 @@ class TestIdentity(Base):
         assert records[0]["sp"] == "qq:u"
         assert records[1]["bot"] == 1 and records[1]["sp"] == "self"
 
-    def test_resolver_self_alias_and_same_name_ambiguity(self):
+    def test_resolver_ids_names_and_no_alias_guessing(self):
         eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
         names = {"qq:1": "小明", "qq:2": "小明", "qq:3": "小红"}
         aliases = {"小明": {"qq:1", "qq:2"}, "小红": {"qq:3"}}
-        assert eng.resolve_subject_value("我", names, aliases) == "self"
-        assert eng.resolve_subject_value("bot", names, aliases) == "self"
-        assert eng.resolve_subject_value("助手自己", names, aliases) == "self"
+        # 不把中文称呼按词义归类；只认 ID / 唯一实体名 / 后缀标签
+        assert eng.resolve_subject_value("我", names, aliases) == "我"
+        assert eng.resolve_subject_value("bot", names, aliases) == "bot"
+        assert eng.resolve_subject_value("助手自己", names, aliases) == "助手自己"
         assert eng.resolve_subject_value("小红", names, aliases) == "qq:3"
         assert eng.resolve_subject_value("小明", names, aliases) == "小明"
         assert eng.resolve_subject_value("qq:2", names, aliases) == "qq:2"
-        # 角色词当昵称的真实用户不能被 self 抢走；强第一人称仍归 self
+        assert eng.resolve_subject_value("self", {"self": "我"}, {}) == "self"
+        # 真实同名用户：名字唯一匹配仍归用户；重名不猜
         names2 = {"qq:1": "助手", "qq:2": "AI"}
         aliases2 = {"助手": {"qq:1"}, "AI": {"qq:2"}}
         assert eng.resolve_subject_value("助手", names2, aliases2) == "qq:1"
         assert eng.resolve_subject_value("AI", names2, aliases2) == "qq:2"
-        assert eng.resolve_subject_value("我", names2, aliases2) == "self"
-        assert eng.resolve_subject_value("bot", names2, aliases2) == "self"
-        # 用户来源事实（allow_self=False）时，即使 names 含 self→我 也不能归 self
-        names3 = {"self": "我", "qq:1": "小明"}
-        aliases3 = {"我": {"self"}, "小明": {"qq:1"}}
-        assert eng.resolve_subject_value("我", names3, aliases3, allow_self=False) == "我"
-        assert eng.resolve_subject_value("self", names3, aliases3, allow_self=False) == "self"
-        assert eng.resolve_subject_value("我", names3, aliases3) == "self"
 
     def test_relation_endpoints_self_and_dedup(self):
         eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
         rels = eng.resolve_relations(
             [
-                {"subject": "我", "predicate": "朋友", "object": "小明"},
-                {"subject": "我", "predicate": "朋友", "object": "小明"},
-                {"subject": "我", "predicate": "是", "object": "我"},
+                {"subject": "self", "predicate": "朋友", "object": "小明"},
+                {"subject": "self", "predicate": "朋友", "object": "小明"},
+                {"subject": "self", "predicate": "是", "object": "self"},
             ],
             {"qq:1": "小明"},
             {"小明": {"qq:1"}},
@@ -216,21 +210,22 @@ class TestIdentity(Base):
         ]
 
     def test_normalize_fact_subjects_and_fields(self):
-        i1 = self.add_fact(subject="我", content="我喜欢猫")
-        i2 = self.add_fact(subject="bot", content="机器人喜欢猫")
+        recs = self.add_records(["user", "assistant"])
+        user_rec, bot_rec = recs[0], recs[1]
+        self.add_fact(subject="我", content="我喜欢猫", source_ids=[bot_rec])
+        self.add_fact(subject="bot", content="机器人喜欢猫", source_ids=[bot_rec])
         i3 = self.add_fact(
             subject="qq:u",
             content="小明喜欢狗",
+            source_ids=[user_rec],
             tags=["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"],
-            relations=[{"subject": "我", "predicate": "朋友", "object": "qq:u"}],
+            relations=[{"subject": "self", "predicate": "朋友", "object": "qq:u"}],
         )
         report = self.store.normalize_fact_subjects()
-        assert report["facts"] == 3
+        assert report["facts"] == 2
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["我喜欢猫"] == "self"
         assert subjects["机器人喜欢猫"] == "self"
-        rel_row = next(f for f in self.store.facts(self.sid) if f["content"] == "小明喜欢狗")
-        assert rel_row["relations"][0]["subject"] == "self"
         # simulate legacy oversized tags (new writes are already normalised)
         with self.store.connect() as db:
             db.execute(
@@ -240,7 +235,6 @@ class TestIdentity(Base):
         fields = self.store.normalize_fact_fields()
         assert fields["facts"] == 1
         assert len(next(f for f in self.store.facts(self.sid) if f["content"] == "小明喜欢狗")["tags"]) <= 12
-
 
 class TestTagCap(Base):
     def test_add_fact_identical_fingerprint_does_not_grow_tags(self):
@@ -552,54 +546,65 @@ class TestUserFirstPersonNormalization(Base):
         assert subjects["我喜欢猫"] == "self"
 
 
-class TestSelfSourcePreference(Base):
-    def test_assistant_role_word_prefers_self_even_with_same_named_user(self):
-        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
-        names = {"qq:1": "助手"}
-        aliases = {"助手": {"qq:1"}}
-        assert eng.resolve_subject_value("助手", names, aliases) == "qq:1"
-        assert eng.resolve_subject_value("助手", names, aliases, prefer_self=True) == "self"
-        assert eng.resolve_subject_value(
-            "助手", names, aliases, allow_self=False
-        ) == "qq:1"
+class TestSourceBasedExtraction(Base):
+    def test_unresolved_alias_word_falls_back_to_source_speaker(self):
+        self.add_records(["user", "assistant", "user", "assistant"])
+        cfg = c.Settings(
+            compress_batch_mode="records", threshold=4, batch_size=2,
+            probability=1.0, ooc_filter_enabled=False, model_retries=0,
+        )
 
-    def test_normalize_by_source_type_with_same_named_user(self):
-        recs = self.add_records(["user", "assistant"])
-        user_rec, bot_rec = recs[0], recs[1]
-        # give the user record a speaker named 助手
-        with self.store.connect() as db:
-            db.execute(
-                "UPDATE records SET speaker='助手', speaker_id='qq:u' WHERE id=?",
-                (user_rec,),
+        async def model(*args):
+            payload = args[-1]
+            r_user = next(x["id"] for x in payload["records"] if not x.get("bot"))
+            r_bot = next(x["id"] for x in payload["records"] if x.get("bot"))
+            return json.dumps(
+                {
+                    "summary": "聊了些事",
+                    "facts": [
+                        {
+                            "category": "profile", "subject": "我",
+                            "content": "用户今年十八岁", "reason": "原话",
+                            "scenario": "日常", "tags": [], "relations": [],
+                            "source_ids": [r_user], "importance": 5,
+                        },
+                        {
+                            "category": "preference", "subject": "我",
+                            "content": "助手喜欢猫", "reason": "原话",
+                            "scenario": "日常", "tags": [], "relations": [],
+                            "source_ids": [r_bot], "importance": 5,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
             )
-        self.store.observe_name("qq:u", "助手", context=self.sid)
-        a = self.add_fact(subject="助手", content="用户自称助手", source_ids=[user_rec])
-        b = self.add_fact(subject="我", content="助手喜欢猫", source_ids=[bot_rec])
-        report = self.store.normalize_fact_subjects()
-        assert report["facts"] >= 2
+
+        eng = e.Engine(self.store, lambda: cfg, model, None, None)
+        run(eng.compress(self.sid))
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
-        assert subjects["用户自称助手"] == "qq:u"
+        assert subjects["用户今年十八岁"] == "qq:u"
         assert subjects["助手喜欢猫"] == "self"
 
-
-class TestUserOnlyAboutAssistant(Base):
-    def test_user_talking_about_assistant_maps_to_self(self):
-        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
-        names = {"self": "我", "qq:u": "小明"}
-        aliases = {"小明": {"qq:u"}}
-        assert eng.resolve_subject_value("助手自己", names, aliases, allow_self=False) == "self"
-        assert eng.resolve_subject_value("助手", names, aliases, allow_self=False) == "self"
-        assert eng.resolve_subject_value("我", names, aliases, allow_self=False) == "我"
-
-    def test_storage_normalize_user_fact_about_assistant(self):
-        recs = self.add_records(["user"])
-        a = self.add_fact(subject="助手自己", content="用户说助手喜欢草莓", source_ids=[recs[0]])
-        b = self.add_fact(subject="我", content="用户今年十八岁", source_ids=[recs[0]])
+    def test_storage_normalize_dirty_subject_by_source_role(self):
+        recs = self.add_records(["user", "assistant"])
+        user_rec, bot_rec = recs[0], recs[1]
+        self.add_fact(subject="我", content="用户今年十八岁", source_ids=[user_rec])
+        self.add_fact(subject="bot", content="助手喜欢猫", source_ids=[bot_rec])
+        self.add_fact(subject="我", content="混来源不动", source_ids=[user_rec, bot_rec])
         self.store.normalize_fact_subjects()
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
-        assert subjects["用户说助手喜欢草莓"] == "self"
         assert subjects["用户今年十八岁"] == "qq:u"
+        assert subjects["助手喜欢猫"] == "self"
+        assert subjects["混来源不动"] == "我"
 
+    def test_same_named_user_name_match_wins_over_source_fallback(self):
+        recs = self.add_records(["assistant"])
+        bot_rec = recs[0]
+        self.store.observe_name("qq:1", "助手", context=self.sid)
+        self.add_fact(subject="助手", content="关于某个用户", source_ids=[bot_rec])
+        self.store.normalize_fact_subjects()
+        subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
+        assert subjects["关于某个用户"] == "qq:1"
 
 class TestLLMDisplayLabels(Base):
     def test_reserved_self_label_and_duplicate_users(self):
@@ -635,17 +640,14 @@ class TestLLMDisplayLabels(Base):
 
     def test_resolver_accepts_display_suffix_labels(self):
         eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
-        names = {"qq:1": "小明", "qq:2": "小明", "qq:3": "你（自己）"}
-        aliases = {"小明": {"qq:1", "qq:2"}, "你（自己）": {"qq:3"}}
+        names = {"qq:1": "小明", "qq:2": "小明"}
+        aliases = {"小明": {"qq:1", "qq:2"}}
         assert eng.resolve_subject_value("小明(qq:1)", names, aliases) == "qq:1"
         assert eng.resolve_subject_value("小明(qq:2)", names, aliases) == "qq:2"
-        assert eng.resolve_subject_value("你（自己）(qq:3)", names, aliases) == "qq:3"
-        # 真有同名用户时，裸「你（自己）」优先归该用户（同名安全）；没有同名用户时归 self
-        assert eng.resolve_subject_value("你（自己）", names, aliases) == "qq:3"
-        assert eng.resolve_subject_value(
-            "你（自己）", {"qq:1": "小明"}, {"小明": {"qq:1"}}
-        ) == "self"
-        assert eng.resolve_subject_value("我", names, aliases) == "self"
+        # 无后缀的同名裸名字不猜
+        assert eng.resolve_subject_value("小明", names, aliases) == "小明"
+        # 中文称呼不再按词义归 self
+        assert eng.resolve_subject_value("我", names, aliases) == "我"
 
     def test_storage_normalize_strips_display_suffix(self):
         self.store.observe_name("qq:1", "小明", context=self.sid)
@@ -656,24 +658,3 @@ class TestLLMDisplayLabels(Base):
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["一号小明"] == "qq:1"
         assert subjects["二号小明"] == "qq:2"
-
-
-class TestAllSelfAliasSameNameSafety(Base):
-    def test_every_self_alias_respects_same_named_user(self):
-        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
-        names = {"qq:1": "助手自己", "qq:2": "机器人自身"}
-        aliases = {"助手自己": {"qq:1"}, "机器人自身": {"qq:2"}}
-        assert eng.resolve_subject_value("助手自己", names, aliases) == "qq:1"
-        assert eng.resolve_subject_value("机器人自身", names, aliases) == "qq:2"
-        assert eng.resolve_subject_value(
-            "助手自己", names, aliases, allow_self=False
-        ) == "qq:1"
-        # 全助手来源时助理说「助手自己」归 self
-        assert eng.resolve_subject_value(
-            "助手自己", names, aliases, prefer_self=True
-        ) == "self"
-        # 无同名用户时仍归 self
-        assert eng.resolve_subject_value("助手自己", {"qq:9": "小明"}, {}) == "self"
-        # 消歧后缀始终按后缀归实体
-        assert eng.resolve_subject_value("助手自己(self)", names, aliases) == "self"
-        assert eng.resolve_subject_value("助手自己(qq:1)", names, aliases) == "qq:1"

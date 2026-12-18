@@ -79,59 +79,6 @@ def normalize_relations(relations, limit=RELATION_LIMIT):
 
 # ── OOC safety-alignment residue detection ──────────────────────────
 
-SELF_ALIAS_LIST = (
-    "我",
-    "我自己",
-    "自己",
-    "本人",
-    "bot",
-    "机器人",
-    "助手",
-    "ai",
-    "assistant",
-    "self",
-    "legacy:self",
-    "机器人自身",
-    "助手自己",
-    "你（自己）",
-    "你(自己)",
-)
-_SELF_ALIAS_KEYS = {item.casefold().replace(" ", "") for item in SELF_ALIAS_LIST}
-# First-person / explicit self tokens are always the assistant itself; role
-# words (bot/助手/AI/机器人) must not steal a real same-named user entity.
-_SELF_STRONG_KEYS = {
-    item.casefold().replace(" ", "")
-    for item in (
-        "我", "我自己", "自己", "本人", "self", "legacy:self",
-        "助手自己", "机器人自身",
-    )
-}
-# First-person tokens are the speaker of a user-only message most of the time;
-# assistant-reference tokens (助手自己/self/助手/bot…) are about the assistant.
-_FIRST_PERSON_KEYS = {
-    item.casefold().replace(" ", "") for item in ("我", "我自己", "自己", "本人")
-}
-
-
-def _squash(value):
-    return "".join(str(value or "").split()).casefold()
-
-
-def is_self_alias(value):
-    key = _squash(value)
-    return bool(key) and key in _SELF_ALIAS_KEYS
-
-
-def is_strong_self_alias(value):
-    key = _squash(value)
-    return bool(key) and key in _SELF_STRONG_KEYS
-
-
-def is_first_person_alias(value):
-    key = _squash(value)
-    return bool(key) and key in _FIRST_PERSON_KEYS
-
-
 # High-precision refusal grammar.  "小明拒绝帮我写作业" (third-person name) and
 # "我朋友做不了" (my friend can't) must never match; only the assistant's own
 # refusal/deflection patterns do.

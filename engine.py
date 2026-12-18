@@ -1156,15 +1156,11 @@ class Engine:
             return "助手自己"
         return name
 
-    def resolve_subject_value(
-        self, subject, names, aliases=None, allow_self=True, prefer_self=False
-    ):
+    def resolve_subject_value(self, subject, names, aliases=None):
         """把模型写的 subject 归一成稳定实体 ID（纯函数，便于测试）。
 
-        顺序：精确 id → self 别名白名单 → 唯一名字/历史名匹配 → 原样保留。
-        重名（多个实体共享该名字）不猜，宁可保留原文也不制造错误归属。
-        ``allow_self=False`` 用于只有用户来源的事实：此时不把「我」抢给
-        机器人自己，只按真实实体名/调用方给出的发言人 id 处理。
+        只认：精确实体 ID → 带 ``(实体ID)`` 的显示标签 → 唯一实体当前名/历史名。
+        不把中文称呼（我/助手/bot…）按词义归类；重名不猜，保留原文。
         """
         raw_value = str(subject or "").strip()
         suffix_id = identity.display_suffix_id(raw_value)
@@ -1173,25 +1169,13 @@ class Engine:
         value = bare_id(subject)
         if not value:
             return value
-        if value in names and (
-            allow_self or value not in (identity.SELF, identity.SELF_ID)
-        ):
+        if value in (identity.SELF, identity.SELF_ID):
+            return identity.SELF
+        if value in names:
             return value
         key = squeeze(value)
-        matched_alias = set((aliases or {}).get(key) or set())
-        if hygiene.is_self_alias(value):
-            real_matched = matched_alias - {identity.SELF}
-            # A real same-named entity always wins unless the evidence is
-            # all-assistant (the assistant speaking about itself).
-            if prefer_self:
-                return identity.SELF
-            if not real_matched and (
-                allow_self or not hygiene.is_first_person_alias(value)
-            ):
-                return identity.SELF
-            matched_alias.discard(identity.SELF)
         if aliases:
-            matched = matched_alias
+            matched = aliases.get(key) or set()
             if len(matched) == 1:
                 return next(iter(matched))
             if len(matched) > 1:
@@ -1201,26 +1185,17 @@ class Engine:
             for entity_id, name in (names or {}).items()
             if name
             and squeeze(name) == key
-            and (allow_self or entity_id not in (identity.SELF, identity.SELF_ID))
+            and entity_id not in (identity.SELF, identity.SELF_ID)
         ]
         if len(matched) == 1:
             return matched[0]
         return value
 
-    async def id_for_subject(self, subject, names, aliases=None, allow_self=True, prefer_self=False):
-        """把模型写的 subject 归一成稳定实体 ID。
+    async def id_for_subject(self, subject, names, aliases=None):
+        """把模型写的 subject 归一成稳定实体 ID（不做称呼词义猜测）。"""
+        return self.resolve_subject_value(subject, names or {}, aliases)
 
-        ``qq:769690776(周武)`` → ``qq:769690776``；self 别名（我/bot/助手/…）→
-        ``self``；只写了名字且能唯一对上实体（含历史名）→ 换成它的 ID。
-        """
-        return self.resolve_subject_value(
-            subject, names or {}, aliases,
-            allow_self=allow_self, prefer_self=prefer_self,
-        )
-
-    def resolve_relations(
-        self, relations, names, aliases=None, allow_self=True, prefer_self=False
-    ):
+    def resolve_relations(self, relations, names, aliases=None):
         """把关系两端也归一，并去掉归一后自环/重复的连线。"""
         resolved = []
         for rel in relations or []:
@@ -1229,12 +1204,10 @@ class Engine:
             if not isinstance(rel, dict):
                 continue
             subject = self.resolve_subject_value(
-                rel.get("subject", ""), names or {}, aliases,
-                allow_self=allow_self, prefer_self=prefer_self,
+                rel.get("subject", ""), names or {}, aliases
             )
             obj = self.resolve_subject_value(
-                rel.get("object", ""), names or {}, aliases,
-                allow_self=allow_self, prefer_self=prefer_self,
+                rel.get("object", ""), names or {}, aliases
             )
             predicate = str(rel.get("predicate") or "").strip()
             if not subject or not obj or not predicate or subject == obj:
@@ -1243,6 +1216,37 @@ class Engine:
                 {"subject": subject, "predicate": predicate, "object": obj}
             )
         return hygiene.normalize_relations(resolved)
+
+    @staticmethod
+    def unique_source_speaker(sources, rows_by_id, names):
+        """All sources point to the same stable speaker id (assistant → self)."""
+        found = set()
+        for source in sources or []:
+            row = (rows_by_id or {}).get(source)
+            if not row:
+                return ""
+            role = str(row.get("role") or "")
+            if role == "assistant":
+                found.add(identity.SELF)
+                continue
+            if role != "user":
+                return ""
+            sid = str(row.get("speaker_id") or "").strip()
+            if not sid:
+                speaker = str(row.get("speaker") or "").strip()
+                if speaker:
+                    matched = [
+                        uid
+                        for uid, name in (names or {}).items()
+                        if name == speaker
+                        and uid not in (identity.SELF, identity.SELF_ID)
+                    ]
+                    if len(matched) == 1:
+                        sid = matched[0]
+            if not sid:
+                return ""
+            found.add(sid)
+        return next(iter(found)) if len(found) == 1 else ""
 
     # ── v2.18.74：JEV 决策（生效）──────────────────────────────
     async def jev_compress_screen(self, candidates, cfg):
@@ -1830,6 +1834,29 @@ class Engine:
             aliases = {
                 "r%d" % (index + 1): row["id"] for index, row in enumerate(candidates)
             }
+            name_items = identity.unique_names([
+                *(
+                    {
+                        "id": user,
+                        "name": self.self_label(user, names[user]),
+                    }
+                    for user in sorted(
+                        {u for r in candidates for u in (r["users"] or [])}
+                    )
+                    if names.get(user)
+                ),
+                {"id": identity.SELF, "name": "助手自己"},
+            ])
+            payload_names = {item["id"]: item["name"] for item in name_items}
+            # 本批给模型看的标签（唯一）也作为精确标签映射；不包含任何词义别名。
+            full_aliases = {
+                key: set(value) for key, value in (aliases_map or {}).items()
+            }
+            for item in name_items:
+                key = squeeze(item["name"])
+                if key:
+                    full_aliases.setdefault(key, set()).add(item["id"])
+            rows_by_id = {row["id"]: row for row in candidates}
             payload = {
                 "range": {
                     "start": full_time(min(r["start"] for r in candidates)),
@@ -1837,22 +1864,7 @@ class Engine:
                 },
                 # 名字只在顶层给一次（ID → 名字），记录里只用 ID：省 token 且不丢信息；
                 # 同名（含用户叫「助手自己」）时按统一规则加 (ID) 后缀，防归错。
-                "names": {
-                    item["id"]: item["name"]
-                    for item in identity.unique_names([
-                        *(
-                            {
-                                "id": user,
-                                "name": self.self_label(user, names[user]),
-                            }
-                            for user in sorted(
-                                {u for r in candidates for u in (r["users"] or [])}
-                            )
-                            if names.get(user)
-                        ),
-                        {"id": identity.SELF, "name": "助手自己"},
-                    ])
-                },
+                "names": {**payload_names},
                 "records": compress_records(candidates, aliases, names, keep),
                 "context": [],
             }
@@ -1871,43 +1883,36 @@ class Engine:
                     )
                     output = restore_compress_ids(output, aliases)
                     role_by_id = {row["id"]: row["role"] for row in candidates}
-                    speaker_by_id = {
-                        row["id"]: str(row.get("speaker_id") or "")
-                        for row in candidates
-                    }
                     kept_facts, filtered_out = [], 0
                     for fact in output.get("facts", []):
                         sources = list(fact.get("source_ids") or [])
                         roles = [role_by_id.get(source) for source in sources]
-                        only_user = bool(sources) and all(
-                            role == "user" for role in roles
-                        )
                         all_bot = bool(sources) and all(
                             role == "assistant" for role in roles
                         )
-                        allow_self = not only_user
-                        raw_subject = fact.get("subject", "")
-                        fact["subject"] = self.resolve_subject_value(
-                            raw_subject, names, aliases_map,
-                            allow_self=allow_self, prefer_self=all_bot,
+                        raw_subject = str(fact.get("subject") or "").strip()
+                        resolved = self.resolve_subject_value(
+                            raw_subject, names, full_aliases
                         )
                         if (
-                            not allow_self
-                            and hygiene.is_first_person_alias(raw_subject)
-                            and fact["subject"] == bare_id(raw_subject)
+                            resolved == raw_subject
+                            and raw_subject
+                            and raw_subject not in (identity.SELF, identity.SELF_ID)
+                            and ":" not in raw_subject
                         ):
-                            # 用户来源事实被误写成「我」：归到唯一真实发言人 id，
-                            # 绝不落到机器人自己名下。
-                            user_sp = {
-                                speaker_by_id.get(source)
-                                for source in sources
-                                if speaker_by_id.get(source)
-                            }
-                            if len(user_sp) == 1:
-                                fact["subject"] = next(iter(user_sp))
+                            # 模型写了无法解析的称呼：只有它压根不是任何实体名，
+                            # 且来源记录指向唯一稳定发言人时，才用 sp 兜底。
+                            if not await self.store.call(
+                                "entity_name_exists", raw_subject
+                            ):
+                                speaker = self.unique_source_speaker(
+                                    sources, rows_by_id, names
+                                )
+                                if speaker:
+                                    resolved = speaker
+                        fact["subject"] = resolved
                         fact["relations"] = self.resolve_relations(
-                            fact.get("relations") or [], names, aliases_map,
-                            allow_self=allow_self, prefer_self=all_bot,
+                            fact.get("relations") or [], names, full_aliases
                         )
                         if getattr(cfg, "ooc_filter_enabled", True) and hygiene.is_ooc_fact(
                             fact, sources_all_assistant=all_bot
@@ -3112,6 +3117,15 @@ class Engine:
                 {u for row in candidates for u in (row.get("users") or [])}
             )
             names = names or display
+        full_aliases = {key: set(value) for key, value in (aliases_map or {}).items()}
+        for item in identity.unique_names([
+            {"id": entity, "name": self.self_label(entity, name)}
+            for entity, name in names.items()
+            if name
+        ]):
+            key = squeeze(item["name"])
+            if key:
+                full_aliases.setdefault(key, set()).add(item["id"])
         known = {row["id"] for row in candidates}
         by_id = {row["id"]: row for row in candidates}
         items, applied, touched, skipped_locked = [], 0, [], []
@@ -3200,14 +3214,14 @@ class Engine:
                     "category": fact["category"],
                     "common_scope": str(fact.get("common_scope") or ""),
                     "subject": self.resolve_subject_value(
-                        fact.get("subject", ""), names, aliases_map
+                        fact.get("subject", ""), names, full_aliases
                     ),
                     "content": fact["content"],
                     "reason": str(fact.get("reason") or "")[:2000],
                     "scenario": str(fact.get("scenario") or "")[:2000],
                     "tags": list(fact.get("tags") or []),
                     "relations": self.resolve_relations(
-                        fact.get("relations") or [], names, aliases_map
+                        fact.get("relations") or [], names, full_aliases
                     ),
                     "importance": fact.get("importance", 5),
                     "source_ids": [record_id],

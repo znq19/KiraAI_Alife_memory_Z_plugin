@@ -1185,23 +1185,7 @@ class AlifeMemoryPlugin(BasePlugin):
 
     async def _hygiene_normalize_pass(self):
         """Idempotent identity/tag/relation cleanup; used at startup and after legacy import."""
-        extra_self = []
-        try:
-            state_self_id = str(
-                await self.store.call("get_state", "self_id") or ""
-            ).strip()
-            if state_self_id:
-                extra_self.append(state_self_id)
-        except Exception:
-            pass
-        try:
-            persona = await self.ctx.persona_mgr.get_persona()
-            persona_name = str(getattr(persona, "name", "") or "").strip()
-            if persona_name:
-                extra_self.append(persona_name)
-        except Exception:
-            pass
-        norm = await self.store.call("normalize_fact_subjects", extra_self)
+        norm = await self.store.call("normalize_fact_subjects")
         fields = await self.store.call("normalize_fact_fields")
         return norm, fields
 
@@ -3167,10 +3151,6 @@ class AlifeMemoryPlugin(BasePlugin):
                         category: [next(view) for _ in facts]
                         for category, facts in profile.get("categories", {}).items()
                     }
-                    for _rows in profile["categories"].values():
-                        for _row in _rows:
-                            if _row.get("u") in (identity.SELF, identity.SELF_ID):
-                                _row["u"] = identity.SELF_LLM_LABEL
                 if profile.get("entity"):
                     profile["entity"]["name"] = llm_entity_name(
                         profile["entity"].get("id"),
@@ -5816,13 +5796,12 @@ class AlifeMemoryPlugin(BasePlugin):
                 suffix_id = identity.display_suffix_id(raw_subject)
                 if suffix_id:
                     patch = {**patch, "subject": suffix_id}
-                elif self.engine is not None:
-                    patch = {
-                        **patch,
-                        "subject": self.engine.resolve_subject_value(
-                            raw_subject, {}, {}
-                        ),
-                    }
+                elif raw_subject in (
+                    identity.SELF_ID,
+                    identity.SELF,
+                    identity.SELF_LLM_LABEL,
+                ):
+                    patch = {**patch, "subject": identity.SELF}
             edit = Edit(
                 kind=kind,
                 target=value,

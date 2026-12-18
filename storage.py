@@ -1392,6 +1392,26 @@ class Store:
             self.bump(db)
             return True
 
+    def entity_name_exists(self, name):
+        """Exact entity name/history/id existence (no alias semantics)."""
+        text = str(name or "").strip()
+        if not text:
+            return False
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM entities WHERE (id=? OR name=?) "
+                "AND id NOT IN ('self','legacy:self') LIMIT 1",
+                (text, text),
+            ).fetchone()
+            if row:
+                return True
+            row = db.execute(
+                "SELECT 1 FROM entity_names WHERE name=? "
+                "AND entity_id NOT IN ('self','legacy:self') LIMIT 1",
+                (text,),
+            ).fetchone()
+        return row is not None
+
     def entities(self, query="", ids=None, limit=100, offset=0, summaries=0):
         clauses, args = [], []
         if ids is not None:
@@ -1399,10 +1419,9 @@ class Store:
             args.append(dump(list(ids)))
         if query:
             clauses.append(
-                "(instr(lower(e.id),lower(?))>0 OR EXISTS (SELECT 1 FROM entity_names n WHERE n.entity_id=e.id AND instr(lower(n.name),lower(?))>0)"
-                " OR (e.id='self' AND lower(?) IN ('助手自己','助手自己(我)','你（自己）','你(自己)')))"
+                "(instr(lower(e.id),lower(?))>0 OR EXISTS (SELECT 1 FROM entity_names n WHERE n.entity_id=e.id AND instr(lower(n.name),lower(?))>0))"
             )
-            args.extend([query, query, str(query).strip()])
+            args.extend([query, query])
         with self.connect() as db:
             rows = [
                 dict(r)
@@ -2859,19 +2878,15 @@ class Store:
     def _squash_name(value):
         return "".join(str(value or "").split()).casefold()
 
-    def normalize_fact_subjects(self, extra_self_names=()):
-        """One-shot idempotent repair: canonicalise self aliases + entity names.
+    def normalize_fact_subjects(self):
+        """One-shot idempotent repair using stable IDs / entity names / source roles.
 
-        Also normalises relation endpoints.  Ambiguous names (two entities
-        sharing a name) are never guessed; only exact ids, self aliases and
-        unique entity name/history matches are rewritten.  Every change keeps a
-        version snapshot and recomputes the fingerprint.
+        No word-meaning aliases: exact ids, display ``名字(实体ID)`` labels,
+        unique entity current/history names; unresolved dirty subjects fall back
+        to the unique source speaker (assistant → self, user → speaker_id) only
+        when the raw value is not any known entity name.  Ambiguous names and
+        mixed sources are left untouched.  Every change writes a version.
         """
-        extra_names = {
-            self._squash_name(name)
-            for name in extra_self_names
-            if str(name or "").strip()
-        }
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             entities = [
@@ -2893,38 +2908,26 @@ class Store:
                 if key:
                     aliases.setdefault(key, set()).add(r["entity_id"])
 
-            def resolve(value, all_bot, allow_self=True):
+            def resolve(value):
                 raw = str(value or "").strip()
                 if not raw:
-                    return raw
+                    return raw, False
                 _suffix = identity.display_suffix_id(raw)
                 if _suffix:
                     raw = _suffix
                 elif "(" in raw:                     # qq:123(昵称) → qq:123
                     raw = raw.split("(", 1)[0].strip()
                 if not raw:
-                    return raw
+                    return raw, False
+                if raw in (identity.SELF, identity.SELF_ID):
+                    return identity.SELF, True
                 if raw in entity_ids:
-                    return raw
+                    return raw, True
                 key = self._squash_name(raw)
                 matched = set(aliases.get(key) or set())
-                if hygiene.is_self_alias(raw):
-                    real_matched = matched - {identity.SELF}
-                    if all_bot or (
-                        not real_matched
-                        and (
-                            allow_self
-                            or not hygiene.is_first_person_alias(raw)
-                        )
-                    ):
-                        return identity.SELF
-                    # 真实同名实体优先；user-only 的「我」留给发言人兜底
-                    matched.discard(identity.SELF)
-                if key in extra_names and all_bot and matched <= {identity.SELF}:
-                    return identity.SELF
                 if len(matched) == 1:
-                    return next(iter(matched))
-                return raw
+                    return next(iter(matched)), True
+                return raw, False
 
             source_roles = {}
             source_speakers = {}
@@ -2951,33 +2954,27 @@ class Store:
                 sources = fact.get("sources") or []
                 roles = [source_roles.get(s) for s in sources]
                 all_bot = bool(sources) and all(role == "assistant" for role in roles)
-                only_user = bool(sources) and all(role == "user" for role in roles)
-                allow_self = not only_user
+                all_user = bool(sources) and all(role == "user" for role in roles)
                 user_speakers = {
                     source_speakers.get(s) for s in sources if source_speakers.get(s)
                 }
                 fallback_speaker = (
                     next(iter(user_speakers)) if len(user_speakers) == 1 else ""
                 )
-
-                def resolve_fact_value(value):
-                    resolved = resolve(value, all_bot, allow_self)
-                    if (
-                        not allow_self
-                        and hygiene.is_first_person_alias(value)
-                        and resolved == str(value or "").strip()
-                        and fallback_speaker
-                    ):
-                        return fallback_speaker
-                    return resolved
-
-                new_subject = resolve_fact_value(fact["subject"])
+                new_subject, known = resolve(fact["subject"])
+                if not known and str(fact["subject"] or "").strip():
+                    raw_key = self._squash_name(fact["subject"])
+                    if raw_key not in aliases:
+                        if all_bot:
+                            new_subject, known = identity.SELF, True
+                        elif all_user and fallback_speaker:
+                            new_subject, known = fallback_speaker, True
                 resolved_relations = []
                 for rel in fact.get("relations") or []:
                     if not isinstance(rel, dict):
                         continue
-                    r_subject = resolve_fact_value(rel.get("subject"))
-                    r_object = resolve_fact_value(rel.get("object"))
+                    r_subject, _ = resolve(rel.get("subject"))
+                    r_object, _ = resolve(rel.get("object"))
                     resolved_relations.append(
                         {
                             "subject": r_subject,
@@ -5541,22 +5538,16 @@ class Store:
                             "SELECT real FROM short_ids WHERE short=?", (code.strip(),)
                         ).fetchone()
                         hits = {_row[0]} if _row else set()
-                    elif hygiene.is_self_alias(wanted):
-                        named = {row[0] for row in db.execute(
-                            "SELECT id FROM entities WHERE id=? OR name=?",
-                            (wanted, wanted),
-                        ) if row[0] not in (identity.SELF, identity.SELF_ID)}
-                        if (
-                            all(s in bot_only for s in (old.get("sources") or []))
-                            or not named
-                        ):
-                            hits = {identity.SELF}
-                        else:
-                            # 有真实同名用户时，审计写角色词/保留标签按同名用户处理，不抢给 self
-                            hits = named
                     else:
-                        hits = {row[0] for row in db.execute(
-                            "SELECT id FROM entities WHERE id=? OR name=?", (wanted, wanted))}
+                        hits = {
+                            row[0]
+                            for row in db.execute(
+                                "SELECT id FROM entities WHERE id=? OR name=?",
+                                (wanted, wanted),
+                            )
+                            if row[0] not in (identity.SELF, identity.SELF_ID)
+                            or wanted in (identity.SELF, identity.SELF_ID)
+                        }
                     # 重名撞车时**必须拒绝** ✗（任取一个 = 制造新的错记，正是本次事故那一类）
                     hit = (hits.pop(),) if len(hits) == 1 else None
                     if hit and hit[0] != old["subject"]:
