@@ -119,7 +119,8 @@ _GROUPED_FACT_DOC = (
     # v2.18.19：注入已改成**紧凑简报** ✗ 旧说明还在教模型读 JSON 数组/键名 ✓
     # ⇒ 模型会去找不存在的结构 ✓ 这里按**真实渲染**重写 ✓
     "记忆简报（m）格式：首行【记忆·范围】会话｜主体码=名字；"
-    "事实 = <主体码> <类别码> <内容> ★重要度 <关系> <时间>（后三项可缺）。\n"
+    "事实 = <主体码> <类别码> <内容> ★重要度 <关系> <时间>（后三项可缺）。"
+    "主体码=你（自己）=你自己；同名用户显示成 名字(账号)。\n"
     "存档 = <序号>|<角色>|<时间>|<说话人>|<内容>；A=助手 U=用户，"
     "L 后数字=摘要层级（越高越概括），*=永久记忆，@=来自别的会话。\n"
     "跨会话 = - <时间> <角色> <说话人>｜<内容>，末标「来自 会话」。\n"
@@ -411,9 +412,7 @@ MEMORY_RULES = (
 
 def llm_entity_name(entity_id, name):
     """LLM-facing display name for entities (UI still shows「我」for self)."""
-    if entity_id in (identity.SELF, identity.SELF_ID):
-        return "助手自己"
-    return name
+    return identity.llm_entity_name(entity_id, name)
 
 
 def memory_rules(view=None):
@@ -1819,6 +1818,13 @@ class AlifeMemoryPlugin(BasePlugin):
             used_fact_ids.add(fact_id)
             if len(neighbors) >= cap:
                 break
+        if neighbors:
+            labeled = identity.llm_names([
+                {"id": item.get("other"), "name": item.get("name")}
+                for item in neighbors
+            ])
+            for item, labeled_item in zip(neighbors, labeled):
+                item["name"] = labeled_item["name"]
         return neighbors, merge_rows
 
     def _llm_client(self, ref):
@@ -3039,6 +3045,12 @@ class AlifeMemoryPlugin(BasePlugin):
                                            reverse=True)[:3]
                 ]
             entities.append(item)
+        if entities:
+            labeled = identity.llm_names([
+                {"id": item["i"], "name": item["n"]} for item in entities
+            ])
+            for item, labeled_item in zip(entities, labeled):
+                item["n"] = labeled_item["name"]
         return self.recall_result(event, {"ok": True, "entities": entities})
 
     @register.tool(
@@ -3158,17 +3170,29 @@ class AlifeMemoryPlugin(BasePlugin):
                     for _rows in profile["categories"].values():
                         for _row in _rows:
                             if _row.get("u") in (identity.SELF, identity.SELF_ID):
-                                _row["u"] = "助手自己"
-                if profile.get("entity") and profile["entity"].get("id") in (
-                    identity.SELF,
-                    identity.SELF_ID,
-                ):
-                    profile["entity"]["name"] = "助手自己"
+                                _row["u"] = identity.SELF_LLM_LABEL
+                if profile.get("entity"):
+                    profile["entity"]["name"] = llm_entity_name(
+                        profile["entity"].get("id"),
+                        profile["entity"].get("name"),
+                    )
                 profiles.append(profile)
         # v2.18.74：主动召回（GetProfile）也吃 JEV —— 按当前对话重排事实
         # 2026-09-25：先扩池（×3）⇒ 重排后按类别**截回原条数** ✓
         #   （顺序即筛选：`profile_summary_count` 会截断，谁排前面谁被看到 ✓）
         profiles = await self._profile_refine(event, profiles, self.settings)
+        if profiles:
+            labeled = identity.llm_names([
+                {
+                    "id": (p.get("entity") or {}).get("id"),
+                    "name": (p.get("entity") or {}).get("name"),
+                    "aliases": [],
+                }
+                for p in profiles
+            ])
+            for prof, item in zip(profiles, labeled):
+                if prof.get("entity"):
+                    prof["entity"]["name"] = item["name"]
         _kept_n = 0
         if _want_n:
             for prof in profiles:
@@ -3769,19 +3793,20 @@ class AlifeMemoryPlugin(BasePlugin):
         }
         # 不把 self 塞进 base_ids（limit=30 时 updated=0 会把真实实体挤出去）；
         # self 只走 extra_ids / 下面的兜底映射，保证码表有它且不挤人。
-        base_names = []
+        base_raw = []
         for n in await self.store.call(
             "entities",
             ids=base_ids,
             limit=30,
         ):
-            item = {"id": n["id"], "name": llm_entity_name(n["id"], n["name"])}
+            item = {"id": n["id"], "name": n["name"]}
             aliases = [
                 a for a in dict.fromkeys(h["name"] for h in n["history"]) if a
             ][:3]
             if aliases and n["id"] not in (identity.SELF, identity.SELF_ID):
                 item["aliases"] = aliases
-            base_names.append(item)
+            base_raw.append(item)
+        base_names = identity.llm_names(base_raw)
         # 只补「模型真的会拿来解释短码」的 id：点名实体 + 关系端点。
         # 不补所有事实主体（否则 10 个路人会把码表撑大，反而更费 token）。
         extra_ids = {str(value) for value in subjects if value}
@@ -3800,28 +3825,25 @@ class AlifeMemoryPlugin(BasePlugin):
                         extra_ids.add(str(value))
         extra_ids -= {str(n["id"]) for n in base_names}
         extra_ids.discard("")
-        extra_names = []
+        extra_raw = []
         if extra_ids:
             for n in await self.store.call(
                 "entities", ids=extra_ids,
                 limit=max(1, min(20, len(extra_ids))),
             ):
-                item = {"id": n["id"], "name": llm_entity_name(n["id"], n["name"])}
+                item = {"id": n["id"], "name": n["name"]}
                 aliases = [a for a in dict.fromkeys(
                     h["name"] for h in n["history"] if h.get("name")
                 )][:3]
                 if aliases and n["id"] not in (identity.SELF, identity.SELF_ID):
                     item["aliases"] = aliases
-                extra_names.append(item)
-        name_by_id = {n["id"]: n for n in base_names}
-        for item in extra_names:
-            name_by_id.setdefault(item["id"], item)
-        if self_subject_used and identity.SELF not in name_by_id:
-            name_by_id[identity.SELF] = {
-                "id": identity.SELF,
-                "name": "助手自己",
-            }
-        names = list(name_by_id.values())
+                extra_raw.append(item)
+        all_raw = list({n["id"]: n for n in [*base_raw, *extra_raw]}.values())
+        if self_subject_used and identity.SELF not in {
+            n["id"] for n in all_raw
+        }:
+            all_raw.append({"id": identity.SELF, "name": "我"})
+        names = identity.llm_names(all_raw)
         if cfg.session_affinity:
             # Provenance lets the model prefer this session without hiding others.
             # 只用基础码表，避免新增的主体名字改变「相关档案来自哪个会话」。
@@ -5789,6 +5811,18 @@ class AlifeMemoryPlugin(BasePlugin):
                         "locked": [await self.store.call("short_id", value)],
                         "note": "这条永久记忆已被用户锁定，任何改动都不会生效；如需修改请让用户在面板上解锁。",
                     })
+            if kind == "fact" and isinstance(patch, dict) and "subject" in patch:
+                raw_subject = str(patch.get("subject") or "").strip()
+                suffix_id = identity.display_suffix_id(raw_subject)
+                if suffix_id:
+                    patch = {**patch, "subject": suffix_id}
+                elif self.engine is not None:
+                    patch = {
+                        **patch,
+                        "subject": self.engine.resolve_subject_value(
+                            raw_subject, {}, {}
+                        ),
+                    }
             edit = Edit(
                 kind=kind,
                 target=value,

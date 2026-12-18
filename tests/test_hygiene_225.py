@@ -599,3 +599,56 @@ class TestUserOnlyAboutAssistant(Base):
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["用户说助手喜欢草莓"] == "self"
         assert subjects["用户今年十八岁"] == "qq:u"
+
+
+class TestLLMDisplayLabels(Base):
+    def test_reserved_self_label_and_duplicate_users(self):
+        ident = importlib.import_module("alife_hygiene_test.identity")
+        items = [
+            {"id": "self", "name": "我"},
+            {"id": "qq:1", "name": "小明", "aliases": ["明仔"]},
+            {"id": "qq:2", "name": "小明", "aliases": ["小明"]},
+            {"id": "qq:3", "name": "你（自己）", "aliases": ["你（自己）", "阿三"]},
+        ]
+        labels = {x["id"]: x for x in ident.llm_names(items)}
+        assert labels["self"]["name"] == "你（自己）"
+        assert labels["qq:1"]["name"] == "小明(qq:1)"
+        assert labels["qq:2"]["name"] == "小明(qq:2)"
+        assert labels["qq:3"]["name"] == "你（自己）(qq:3)"
+        assert labels["qq:3"]["aliases"] == ["阿三"]
+        assert labels["qq:2"]["aliases"] == []
+        assert labels["qq:1"]["aliases"] == ["明仔"]
+
+    def test_unique_names_keeps_custom_self_label_for_backend(self):
+        ident = importlib.import_module("alife_hygiene_test.identity")
+        out = ident.unique_names([
+            {"id": "self", "name": "助手自己"},
+            {"id": "qq:1", "name": "小明"},
+            {"id": "qq:2", "name": "小明"},
+        ])
+        labels = {x["id"]: x["name"] for x in out}
+        assert labels == {
+            "self": "助手自己",
+            "qq:1": "小明(qq:1)",
+            "qq:2": "小明(qq:2)",
+        }
+
+    def test_resolver_accepts_display_suffix_labels(self):
+        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
+        names = {"qq:1": "小明", "qq:2": "小明", "qq:3": "你（自己）"}
+        aliases = {"小明": {"qq:1", "qq:2"}}
+        assert eng.resolve_subject_value("小明(qq:1)", names, aliases) == "qq:1"
+        assert eng.resolve_subject_value("小明(qq:2)", names, aliases) == "qq:2"
+        assert eng.resolve_subject_value("你（自己）(qq:3)", names, aliases) == "qq:3"
+        assert eng.resolve_subject_value("你（自己）", names, aliases) == "self"
+        assert eng.resolve_subject_value("我", names, aliases) == "self"
+
+    def test_storage_normalize_strips_display_suffix(self):
+        self.store.observe_name("qq:1", "小明", context=self.sid)
+        self.store.observe_name("qq:2", "小明", context=self.sid)
+        self.add_fact(subject="小明(qq:1)", content="一号小明")
+        self.add_fact(subject="小明(qq:2)", content="二号小明")
+        self.store.normalize_fact_subjects()
+        subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
+        assert subjects["一号小明"] == "qq:1"
+        assert subjects["二号小明"] == "qq:2"

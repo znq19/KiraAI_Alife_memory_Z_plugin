@@ -93,13 +93,18 @@ SELF_ALIAS_LIST = (
     "legacy:self",
     "机器人自身",
     "助手自己",
+    "你（自己）",
+    "你(自己)",
 )
 _SELF_ALIAS_KEYS = {item.casefold().replace(" ", "") for item in SELF_ALIAS_LIST}
 # First-person / explicit self tokens are always the assistant itself; role
 # words (bot/助手/AI/机器人) must not steal a real same-named user entity.
 _SELF_STRONG_KEYS = {
     item.casefold().replace(" ", "")
-    for item in ("我", "我自己", "自己", "本人", "self", "legacy:self", "助手自己", "机器人自身")
+    for item in (
+        "我", "我自己", "自己", "本人", "self", "legacy:self",
+        "助手自己", "机器人自身", "你（自己）", "你(自己)",
+    )
 }
 # First-person tokens are the speaker of a user-only message most of the time;
 # assistant-reference tokens (助手自己/self/助手/bot…) are about the assistant.

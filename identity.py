@@ -27,6 +27,93 @@ UNSCOPED_ID = LEGACY + "unscoped"
 
 _SESSION_TYPES = {"dm", "gm", "pm"}
 
+# Main-LLM display label for the assistant's own subject (UI still shows「我」).
+SELF_LLM_LABEL = "你（自己）"
+
+
+def _label_key(value):
+    """Normalised compare key for LLM display labels (spaces/case/full-width brackets)."""
+    text = "".join(str(value or "").split()).casefold()
+    return text.replace("（", "(").replace("）", ")")
+
+
+def display_suffix_id(value):
+    """Extract the entity id from a disambiguated display label like 小明(qq:123)."""
+    text = str(value or "").strip()
+    if text.endswith(")") and "(" in text:
+        _base, suffix = text.rsplit("(", 1)
+        suffix = suffix[:-1].strip()
+        if suffix in (SELF, SELF_ID) or ":" in suffix:
+            return suffix
+    return ""
+
+
+def llm_entity_name(entity_id, name):
+    """LLM-facing display label: self is reserved; same-named users get (id)."""
+    if entity_id in (SELF, SELF_ID):
+        return SELF_LLM_LABEL
+    text = str(name or "")
+    if _label_key(text) == _label_key(SELF_LLM_LABEL):
+        return "%s(%s)" % (text, entity_id)
+    return text
+
+
+def _dedupe_names(out):
+    base_keys = {}
+    for item in out:
+        key = _label_key(item.get("name"))
+        if key:
+            base_keys[key] = base_keys.get(key, 0) + 1
+    for item in out:
+        key = _label_key(item.get("name"))
+        if key and base_keys.get(key, 0) > 1:
+            item["name"] = "%s(%s)" % (item.get("name"), item.get("id"))
+    all_keys = {_label_key(item.get("name")) for item in out if item.get("name")}
+    reserved = _label_key(SELF_LLM_LABEL)
+    for item in out:
+        if "aliases" not in item:
+            continue
+        kept, seen = [], set()
+        for alias in item.get("aliases") or []:
+            text = str(alias or "").strip()
+            key = _label_key(text)
+            if not text or key in seen:
+                continue
+            if item.get("id") not in (SELF, SELF_ID) and key == reserved:
+                continue
+            if key in all_keys or key in base_keys:
+                continue
+            seen.add(key)
+            kept.append(text)
+        item["aliases"] = kept
+    return out
+
+
+def llm_names(items):
+    """Return copies of {id,name,aliases?} with unique LLM display labels.
+
+    - self keeps the reserved label; a real user using the reserved label gets
+      its account suffix.
+    - duplicate names in the same rendered list all get (entity id).
+    - aliases that collide with the reserved label or any primary name are
+      omitted from the LLM view (DB/UI keep them untouched).
+    """
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        copy = dict(item)
+        copy["name"] = llm_entity_name(copy.get("id"), copy.get("name"))
+        out.append(copy)
+    return _dedupe_names(out)
+
+
+def unique_names(items):
+    """Like llm_names but keeps names already prepared by the caller (backend who)."""
+    out = [dict(item) for item in (items or []) if isinstance(item, dict)]
+    return _dedupe_names(out)
+
+
 
 def split_adapter(entity_id):
     """Return ``(adapter, number, session_type)`` for ``adapter[:dm|gm]:number``."""

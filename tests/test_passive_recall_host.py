@@ -214,14 +214,15 @@ async def test_injection_survives_empty_query_and_session_scope(tmp_path):
 
 @pytest.mark.asyncio
 async def test_self_fact_injected_as_assistant_self(tmp_path):
-    """注入块里 self 主体显示为「助手自己」（不用「我」，避免与正文/用户视角混）。"""
+    """注入块里 self 主体显示为保留标签「你（自己）」（UI 仍显示「我」）。"""
     plugin = build_plugin(tmp_path)
     await plugin.initialize()
     try:
         event = make_event("机器人喜欢猫")
         add_fact(plugin, event.sid, "self", "self", "机器人喜欢猫")
         block = await inject(plugin, event, "机器人喜欢猫")
-        assert "助手自己" in block
+        assert "你（自己）" in block
+        assert "助手自己" not in block
         assert "机器人喜欢猫" in block
     finally:
         await plugin.terminate()

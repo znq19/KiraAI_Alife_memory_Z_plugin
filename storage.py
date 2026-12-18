@@ -1400,7 +1400,7 @@ class Store:
         if query:
             clauses.append(
                 "(instr(lower(e.id),lower(?))>0 OR EXISTS (SELECT 1 FROM entity_names n WHERE n.entity_id=e.id AND instr(lower(n.name),lower(?))>0)"
-                " OR (e.id='self' AND lower(?) IN ('助手自己','助手自己(我)')))"
+                " OR (e.id='self' AND lower(?) IN ('助手自己','助手自己(我)','你（自己）','你(自己)')))"
             )
             args.extend([query, query, str(query).strip()])
         with self.connect() as db:
@@ -2897,7 +2897,10 @@ class Store:
                 raw = str(value or "").strip()
                 if not raw:
                     return raw
-                if "(" in raw:                       # qq:123(昵称) → qq:123
+                _suffix = identity.display_suffix_id(raw)
+                if _suffix:
+                    raw = _suffix
+                elif "(" in raw:                     # qq:123(昵称) → qq:123
                     raw = raw.split("(", 1)[0].strip()
                 if not raw:
                     return raw
@@ -5536,7 +5539,10 @@ class Store:
                 #   只对 correct 生效；只接受"已知实体"（id 或唯一名字）；拿不准就拒绝，绝不写垃圾 ✓
                 wanted = (a.get("subject") or "").strip() if a["action"] == "correct" else ""
                 if wanted and wanted != old["subject"]:
-                    if "@" in wanted:
+                    _suffix = identity.display_suffix_id(wanted)
+                    if _suffix:
+                        hits = {_suffix}
+                    elif "@" in wanted:
                         # v2.18：消歧写法「名字@短码」—— 重名时审计也能改对归属 ✓
                         # 短码是库里持久稳定的 ✓；解析不到就按"拒绝"处理（不猜 ✗）
                         _base, _sep, code = wanted.rpartition("@")

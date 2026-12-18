@@ -1166,6 +1166,10 @@ class Engine:
         ``allow_self=False`` 用于只有用户来源的事实：此时不把「我」抢给
         机器人自己，只按真实实体名/调用方给出的发言人 id 处理。
         """
+        raw_value = str(subject or "").strip()
+        suffix_id = identity.display_suffix_id(raw_value)
+        if suffix_id:
+            return suffix_id
         value = bare_id(subject)
         if not value:
             return value
@@ -2992,9 +2996,15 @@ class Engine:
                 "cap": cfg.permanent_cap,
                 "budget": cfg.permanent_budget_chars,
                 "who": {
-                    self.self_label(entity, name): entity
-                    for entity, name in names.items()
-                    if name
+                    item["name"]: item["id"]
+                    for item in identity.unique_names([
+                        {
+                            "id": entity,
+                            "name": self.self_label(entity, name),
+                        }
+                        for entity, name in names.items()
+                        if name
+                    ])
                 },
                 "items": [
                     {
