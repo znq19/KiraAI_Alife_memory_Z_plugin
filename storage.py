@@ -613,13 +613,10 @@ class Store:
                 "INSERT OR IGNORE INTO entities(id,kind,name,updated) VALUES (?,?,?,?)",
                 (identity.SELF, "self", "我", 0),
             )
-            _self_row = db.execute(
-                "SELECT name FROM entities WHERE id=?", (identity.SELF,)
-            ).fetchone()
-            if _self_row and not str(_self_row["name"] or "").strip():
-                db.execute(
-                    "UPDATE entities SET name=? WHERE id=?", ("我", identity.SELF)
-                )
+            db.execute(
+                "UPDATE entities SET name=? WHERE id=? AND name IS NOT ?",
+                ("我", identity.SELF, "我"),
+            )
 
         # 检索索引：可用就建（派生数据，失败不影响任何功能）
         try:
@@ -2884,10 +2881,14 @@ class Store:
             entity_ids = {row[0] for row in entities}
             aliases = {}
             for entity_id, name in entities:
+                if entity_id in (identity.SELF, identity.SELF_ID):
+                    continue
                 key = self._squash_name(name)
                 if key:
                     aliases.setdefault(key, set()).add(entity_id)
             for r in db.execute("SELECT entity_id,name FROM entity_names"):
+                if r["entity_id"] in (identity.SELF, identity.SELF_ID):
+                    continue
                 key = self._squash_name(r["name"])
                 if key:
                     aliases.setdefault(key, set()).add(r["entity_id"])
@@ -2905,9 +2906,12 @@ class Store:
                 key = self._squash_name(raw)
                 matched = set(aliases.get(key) or set())
                 if hygiene.is_self_alias(raw):
-                    if allow_self and (
-                        hygiene.is_strong_self_alias(raw)
-                        or not (matched - {identity.SELF})
+                    if all_bot or (
+                        allow_self
+                        and (
+                            hygiene.is_strong_self_alias(raw)
+                            or not (matched - {identity.SELF})
+                        )
                     ):
                         return identity.SELF
                     # user-only evidence: do not let self steal 「我」
@@ -3097,10 +3101,12 @@ class Store:
             out = []
             for fact in facts:
                 sources = fact.get("sources") or []
-                all_bot = bool(sources) and all(
-                    source_roles.get(s) == "assistant" for s in sources
-                )
-                if hygiene.is_ooc_fact(fact, sources_all_assistant=all_bot):
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                all_user = bool(sources) and all(role == "user" for role in roles)
+                if not all_user and hygiene.is_ooc_fact(
+                    fact, sources_all_assistant=all_bot
+                ):
                     continue
                 out.append(fact)
                 if len(out) >= max(1, int(limit or 20)):
@@ -3233,10 +3239,13 @@ class Store:
             tier_a, tier_b = [], []
             for fact in cue_facts:
                 sources = fact.get("sources") or []
-                all_bot = bool(sources) and all(
-                    source_roles.get(s) == "assistant" for s in sources
-                )
-                if hygiene.is_ooc_fact(fact, sources_all_assistant=all_bot):
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                all_user = bool(sources) and all(role == "user" for role in roles)
+                # 用户单方来源的事实绝不自动软删（即使主体被旧数据误标成 self）
+                if not all_user and hygiene.is_ooc_fact(
+                    fact, sources_all_assistant=all_bot
+                ):
                     tier_a.append(fact)
                 else:
                     tier_b.append(fact)
@@ -3298,10 +3307,12 @@ class Store:
                 # 事务内用当前行重新判定（防预览后有人刚改过内容/主体被误删）
                 live = self.row(cur)
                 sources = live.get("sources") or []
-                all_bot = bool(sources) and all(
-                    source_roles.get(s) == "assistant" for s in sources
-                )
-                if not hygiene.is_ooc_fact(live, sources_all_assistant=all_bot):
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                all_user = bool(sources) and all(role == "user" for role in roles)
+                if all_user or not hygiene.is_ooc_fact(
+                    live, sources_all_assistant=all_bot
+                ):
                     continue
                 db.execute(
                     "INSERT INTO versions(kind,target,snapshot,reason,created) VALUES ('fact',?,?,?,?)",
@@ -5524,7 +5535,19 @@ class Store:
                         ).fetchone()
                         hits = {_row[0]} if _row else set()
                     elif hygiene.is_self_alias(wanted):
-                        hits = {identity.SELF}
+                        named = {row[0] for row in db.execute(
+                            "SELECT id FROM entities WHERE id=? OR name=?",
+                            (wanted, wanted),
+                        ) if row[0] not in (identity.SELF, identity.SELF_ID)}
+                        if (
+                            all(s in bot_only for s in (old.get("sources") or []))
+                            or hygiene.is_strong_self_alias(wanted)
+                            or not named
+                        ):
+                            hits = {identity.SELF}
+                        else:
+                            # 有真实同名用户时，审计写「助手」按同名用户处理，不抢给 self
+                            hits = named
                     else:
                         hits = {row[0] for row in db.execute(
                             "SELECT id FROM entities WHERE id=? OR name=?", (wanted, wanted))}

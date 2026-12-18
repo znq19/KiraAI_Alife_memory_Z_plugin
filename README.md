@@ -484,7 +484,7 @@ L0（原始消息层）只增不减（软删 + 冷层，从不真删 ✓），�
 - **写时合并跨类别接线**：`queue_fact_merges` / `merge_facts` 按 `fact_merge_cross_threshold` 发现同主体跨类别重复；合并 payload 给每条事实带 `category`、组内类别不一致时给 `categories`（不给单一 category）并明确要求模型选统一后的 `category`，由合并模型按纠错职责选 merge/relabel/drop 的类别后再统一落库；跨主体绝不合并；修复统一类别后撤回用旧 revision 的问题。
 - **标签/关系限量**：新增 `hygiene.normalize_tags`（≤12 个、≤40 字、保序去重）与 `normalize_relations`（≤20）；`_add_fact` / `merge_facts` / `audit` / `edit` / 迁移全部走它；`AuditAction.tags` / `FactMergeGroup.tags` 契约收紧为 `list[Short]`+12；审计与合并 payload 带现有 tags（不再盲改）。实测 14 标签导致 WebUI 编辑 422 的坑关闭。
 - **失态存量清理**：维护面板新增「扫描失态记忆 / 清理失态记忆 / 审计模型复核灰区 / 重写混合摘要」；零模型扫描事实（确定性 tier A / 灰区 tier B 预览；不看 category，覆盖误记到其他用户/偏好）+ L1+ 摘要（纯失态软删 / 混合预览）；清理只软删进回收站并写版本快照，可还原；灰区可按 20 条/批复用审计模型复核（keep/correct/merge/retract 走原契约与版本，24h 内不重复复核）；混合摘要可先预览再让压缩模型只删失态句重写（版本可恢复、同步父存档 content 快照）；永久记忆不扫描不处理。tidy/dedupe 提示词另加「不得因话题敏感/安全对齐归档或改写永久记忆」。
-- 新增 `hygiene.py` 与 `tests/test_hygiene_225.py`（24 项）；同步 schema/help/前端标签与维护按钮；版本 2.25.0。
+- 新增 `hygiene.py` 与 `tests/test_hygiene_225.py`（26 项）；同步 schema/help/前端标签与维护按钮；版本 2.25.0。
 
 ### v2.24.0 —— 永久记忆锁定（防止自动整理误移出） ✓
 

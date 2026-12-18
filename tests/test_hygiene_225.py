@@ -550,3 +550,33 @@ class TestUserFirstPersonNormalization(Base):
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["我今年十八岁"] == "qq:u"
         assert subjects["我喜欢猫"] == "self"
+
+
+class TestSelfSourcePreference(Base):
+    def test_assistant_role_word_prefers_self_even_with_same_named_user(self):
+        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
+        names = {"qq:1": "助手"}
+        aliases = {"助手": {"qq:1"}}
+        assert eng.resolve_subject_value("助手", names, aliases) == "qq:1"
+        assert eng.resolve_subject_value("助手", names, aliases, prefer_self=True) == "self"
+        assert eng.resolve_subject_value(
+            "助手", names, aliases, allow_self=False
+        ) == "qq:1"
+
+    def test_normalize_by_source_type_with_same_named_user(self):
+        recs = self.add_records(["user", "assistant"])
+        user_rec, bot_rec = recs[0], recs[1]
+        # give the user record a speaker named 助手
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE records SET speaker='助手', speaker_id='qq:u' WHERE id=?",
+                (user_rec,),
+            )
+        self.store.observe_name("qq:u", "助手", context=self.sid)
+        a = self.add_fact(subject="助手", content="用户自称助手", source_ids=[user_rec])
+        b = self.add_fact(subject="我", content="助手喜欢猫", source_ids=[bot_rec])
+        report = self.store.normalize_fact_subjects()
+        assert report["facts"] >= 2
+        subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
+        assert subjects["用户自称助手"] == "qq:u"
+        assert subjects["助手喜欢猫"] == "self"

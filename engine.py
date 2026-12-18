@@ -1131,6 +1131,11 @@ class Engine:
         display = {row["id"]: row["name"] for row in rows if row.get("name")}
         aliases = {}
         for row in rows:
+            # self names/history are handled by the explicit self-alias rules;
+            # keeping them out of the generic alias map prevents a persona name
+            # or old label from stealing a same-named real user.
+            if row["id"] in (identity.SELF, identity.SELF_ID):
+                continue
             names = [row.get("name")]
             names.extend(h.get("name") for h in row.get("history") or [])
             for name in names:
@@ -1151,7 +1156,9 @@ class Engine:
             return "助手自己"
         return name
 
-    def resolve_subject_value(self, subject, names, aliases=None, allow_self=True):
+    def resolve_subject_value(
+        self, subject, names, aliases=None, allow_self=True, prefer_self=False
+    ):
         """把模型写的 subject 归一成稳定实体 ID（纯函数，便于测试）。
 
         顺序：精确 id → self 别名白名单 → 唯一名字/历史名匹配 → 原样保留。
@@ -1170,10 +1177,13 @@ class Engine:
         matched_alias = set((aliases or {}).get(key) or set())
         if hygiene.is_self_alias(value):
             if allow_self:
-                # Strong first-person tokens always mean self; role words only
+                # Strong first-person tokens always mean self.  Role words are
+                # self for all-assistant evidence (prefer_self), otherwise only
                 # when no real (non-self) entity owns that name (same-name safety).
-                if hygiene.is_strong_self_alias(value) or not (
-                    matched_alias - {identity.SELF}
+                if (
+                    prefer_self
+                    or hygiene.is_strong_self_alias(value)
+                    or not (matched_alias - {identity.SELF})
                 ):
                     return identity.SELF
             else:
@@ -1195,17 +1205,20 @@ class Engine:
             return matched[0]
         return value
 
-    async def id_for_subject(self, subject, names, aliases=None, allow_self=True):
+    async def id_for_subject(self, subject, names, aliases=None, allow_self=True, prefer_self=False):
         """把模型写的 subject 归一成稳定实体 ID。
 
         ``qq:769690776(周武)`` → ``qq:769690776``；self 别名（我/bot/助手/…）→
         ``self``；只写了名字且能唯一对上实体（含历史名）→ 换成它的 ID。
         """
         return self.resolve_subject_value(
-            subject, names or {}, aliases, allow_self=allow_self
+            subject, names or {}, aliases,
+            allow_self=allow_self, prefer_self=prefer_self,
         )
 
-    def resolve_relations(self, relations, names, aliases=None, allow_self=True):
+    def resolve_relations(
+        self, relations, names, aliases=None, allow_self=True, prefer_self=False
+    ):
         """把关系两端也归一，并去掉归一后自环/重复的连线。"""
         resolved = []
         for rel in relations or []:
@@ -1214,10 +1227,12 @@ class Engine:
             if not isinstance(rel, dict):
                 continue
             subject = self.resolve_subject_value(
-                rel.get("subject", ""), names or {}, aliases, allow_self=allow_self
+                rel.get("subject", ""), names or {}, aliases,
+                allow_self=allow_self, prefer_self=prefer_self,
             )
             obj = self.resolve_subject_value(
-                rel.get("object", ""), names or {}, aliases, allow_self=allow_self
+                rel.get("object", ""), names or {}, aliases,
+                allow_self=allow_self, prefer_self=prefer_self,
             )
             predicate = str(rel.get("predicate") or "").strip()
             if not subject or not obj or not predicate or subject == obj:
@@ -1858,10 +1873,14 @@ class Engine:
                         only_user = bool(sources) and all(
                             role == "user" for role in roles
                         )
+                        all_bot = bool(sources) and all(
+                            role == "assistant" for role in roles
+                        )
                         allow_self = not only_user
                         raw_subject = fact.get("subject", "")
                         fact["subject"] = self.resolve_subject_value(
-                            raw_subject, names, aliases_map, allow_self=allow_self
+                            raw_subject, names, aliases_map,
+                            allow_self=allow_self, prefer_self=all_bot,
                         )
                         if (
                             not allow_self
@@ -1879,10 +1898,7 @@ class Engine:
                                 fact["subject"] = next(iter(user_sp))
                         fact["relations"] = self.resolve_relations(
                             fact.get("relations") or [], names, aliases_map,
-                            allow_self=allow_self,
-                        )
-                        all_bot = bool(sources) and all(
-                            role == "assistant" for role in roles
+                            allow_self=allow_self, prefer_self=all_bot,
                         )
                         if getattr(cfg, "ooc_filter_enabled", True) and hygiene.is_ooc_fact(
                             fact, sources_all_assistant=all_bot
