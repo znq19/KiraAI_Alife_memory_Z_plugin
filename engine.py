@@ -338,6 +338,8 @@ def build_instruction(purpose, cfg, forced=False, facts_cap=None):
                 cfg.fact_merge_soft_chars,
                 cfg.fact_merge_soft_reason_chars,
             )
+            + "\ngroups[].facts[].category 是各条现有类别；组上给 categories 而没给单一 category "
+            "= 类别不一致：由你按纠错职责选统一后的 category（merge/relabel/drop 都要给）。"
             + ooc_filter_suffix(cfg, "fact_merge")
         )
     if purpose == "dedupe":
