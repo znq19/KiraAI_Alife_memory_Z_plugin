@@ -3411,6 +3411,54 @@ $("#oocScan").onclick = () =>
       button.disabled = false;
     }
   });
+$("#oocArchiveClean").onclick = () =>
+  guard(async () => {
+    const button = $("#oocArchiveClean");
+    button.disabled = true;
+    try {
+      const preview = await api("/maintenance/ooc/archives/rewrite", { apply: false });
+      if (!preview.id) {
+        $("#oocHint").textContent = "没有待重写的混合摘要";
+        return;
+      }
+      if (preview.new === preview.old) {
+        $("#oocHint").textContent = "模型判定这条摘要无需改动";
+        return;
+      }
+      if (!confirm(
+        "混合摘要重写预览（只删失态句，其余信息不应变化）：\n\n" +
+        "原文：" + preview.old + "\n\n改后：" + preview.new +
+        "\n\n写入？旧摘要会留版本可恢复（写入时会再调用一次压缩模型复核）。"
+      )) return;
+      const res = await api("/maintenance/ooc/archives/rewrite", {
+        apply: true,
+        id: preview.id,
+      });
+      $("#oocHint").textContent = res.changed
+        ? "已重写混合摘要（旧版本可恢复）"
+        : "模型复核后未改动";
+      await poll();
+    } finally {
+      button.disabled = false;
+    }
+  });
+$("#oocReview").onclick = () =>
+  guard(async () => {
+    if (!confirm("调用审计模型复核灰区事实？可能产生模型费用；结果只会保留、纠正或撤回，均留版本可还原。")) return;
+    const button = $("#oocReview");
+    button.disabled = true;
+    try {
+      const report = await api("/maintenance/ooc/review", {});
+      $("#oocHint").textContent = report.batches
+        ? "灰区复核完成：" + (report.scanned || 0) + " 条（保留 " +
+          (report.keep || 0) + " · 纠正 " + (report.correct || 0) +
+          " · 合并 " + (report.merge || 0) + " · 撤回 " + (report.retract || 0) + "）"
+        : "没有待复核的灰区事实";
+      await poll();
+    } finally {
+      button.disabled = false;
+    }
+  });
 $("#oocClean").onclick = () =>
   guard(async () => {
     if (!confirm("把扫描到的失态事实与纯失态摘要移入回收站？可随时还原；混合摘要和永久记忆不会被改动。")) return;

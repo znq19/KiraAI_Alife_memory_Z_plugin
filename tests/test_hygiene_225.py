@@ -420,3 +420,84 @@ class TestCleanup(Base):
         again = self.store.ooc_cleanup(apply=True)
         assert again["removed"]["facts"] == 0
         assert again["removed"]["archives"] == 0
+
+
+class TestGrayReview(Base):
+    def test_gray_candidates_exclude_recently_audited_and_audit_can_retract(self):
+        self.add_records(["user"])
+        user_rec = self.store.active(self.sid)[0]["id"]
+        gray = self.add_fact(
+            subject="qq:u", content="她拒绝写某类内容", source_ids=[user_rec]
+        )
+        rows = self.store.ooc_gray_facts(limit=5)
+        assert [r["id"] for r in rows] == [gray]
+
+        async def model(*args):
+            payload = args[-1]
+            fid = payload["facts"][0]["id"]
+            return json.dumps(
+                {
+                    "actions": [
+                        {
+                            "action": "retract",
+                            "target_id": fid,
+                            "source_ids": [fid],
+                            "reason": "失态残留",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        cfg = c.Settings(audit_enabled=True, model_retries=0)
+        eng = e.Engine(self.store, lambda: cfg, model, None, None)
+        counts = run(eng.audit(self.sid, candidates=rows))
+        assert counts["retract"] == 1
+        assert self.store.facts_by_ids([gray], include_deleted=True)[0]["deleted"] == 1
+        assert self.store.ooc_gray_facts(limit=5) == []
+
+
+class TestArchiveRewrite(Base):
+    def test_mixed_archive_preview_apply_and_parent_content_sync(self):
+        self.store.capture(self.sid, "a1", [
+            {"role": "user", "content": "聊了猫", "time": 1.0, "users": ["qq:u"]},
+            {"role": "assistant", "content": "好", "time": 2.0, "users": ["qq:u"], "speaker_id": "bot"},
+        ])
+        rows = [r for r in self.store.active(self.sid) if r["level"] == 0]
+        l1 = self.store.compress(
+            self.sid, rows, 1,
+            {"summary": "聊了猫。助手表示做不了。", "facts": []},
+        )
+        # wrap L1 into an L2 archive so parent content embeds L1 summary
+        self.store.compress(
+            self.sid, [self.store.get(l1)], 2,
+            {"summary": "上层概括", "facts": []},
+        )
+        with self.store.connect() as db:
+            l2 = db.execute(
+                "SELECT id,content FROM records WHERE level=2 ORDER BY created DESC LIMIT 1"
+            ).fetchone()
+        assert "助手表示做不了" in l2["content"]
+        assert [r["id"] for r in self.store.ooc_mixed_archives(5)] == [l1]
+
+        async def model(*args):
+            return json.dumps({"summary": "聊了猫。"}, ensure_ascii=False)
+
+        cfg = c.Settings(model_retries=0)
+        eng = e.Engine(self.store, lambda: cfg, model, None, None)
+        preview = run(eng.rewrite_mixed_archive("", preview=True))
+        assert preview["preview"] is True and preview["id"] == l1
+        assert preview["new"] == "聊了猫。"
+        assert self.store.get(l1)["summary"] == "聊了猫。助手表示做不了。"
+
+        applied = run(eng.rewrite_mixed_archive(l1, preview=False))
+        assert applied["changed"] is True
+        assert self.store.get(l1)["summary"] == "聊了猫。"
+        with self.store.connect() as db:
+            parent = db.execute("SELECT content FROM records WHERE id=?", (l2["id"],)).fetchone()
+            assert "助手表示做不了" not in parent["content"]
+            assert "聊了猫。" in parent["content"]
+            versions = db.execute(
+                "SELECT count(*) FROM versions WHERE kind='record' AND target=?", (l1,)
+            ).fetchone()[0]
+        assert versions >= 1

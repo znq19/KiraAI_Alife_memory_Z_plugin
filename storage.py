@@ -3036,6 +3036,126 @@ class Store:
                 "relations": relations_changed,
             }
 
+    def ooc_gray_facts(self, limit=20, recheck_seconds=86400):
+        """Tier-B candidates (ambiguous refusal wording) for optional audit review.
+
+        Recently audited rows are skipped so repeated clicks advance instead of
+        re-reviewing the same kept facts.
+        """
+        cutoff = time.time() - max(0, int(recheck_seconds or 0))
+        with self.connect() as db:
+            facts = [
+                self.row(r)
+                for r in db.execute(
+                    "SELECT * FROM facts WHERE deleted=0 AND (audited=0 OR audited < ?)",
+                    (cutoff,),
+                )
+            ]
+            source_roles = {}
+            all_sources = {s for f in facts for s in (f.get("sources") or [])}
+            ordered = list(all_sources)
+            for start in range(0, len(ordered), 500):
+                chunk = ordered[start : start + 500]
+                for r in db.execute(
+                    "SELECT id,role FROM records WHERE id IN (%s)"
+                    % ",".join("?" * len(chunk)),
+                    tuple(chunk),
+                ):
+                    source_roles[r["id"]] = str(r["role"] or "")
+            out = []
+            for fact in facts:
+                if not hygiene.looks_like_ooc_cue(fact.get("content") or ""):
+                    continue
+                sources = fact.get("sources") or []
+                all_bot = bool(sources) and all(
+                    source_roles.get(s) == "assistant" for s in sources
+                )
+                if hygiene.is_ooc_fact(fact, sources_all_assistant=all_bot):
+                    continue
+                out.append(fact)
+                if len(out) >= max(1, int(limit or 20)):
+                    break
+        return out
+
+    def ooc_mixed_archives(self, limit=1):
+        """L1+ archives whose summary mixes real info with OOC residue."""
+        out = []
+        with self.connect() as db:
+            for r in db.execute(
+                "SELECT * FROM records WHERE level>=1 AND permanent=0 AND deleted=0 "
+                "ORDER BY id"
+            ):
+                verdict = hygiene.classify_archive_summary(r["summary"] or "")
+                if verdict["ooc"] and not verdict["pure"]:
+                    out.append(dict(r))
+                    if len(out) >= max(1, int(limit or 1)):
+                        break
+        return out
+
+    def rewrite_archive_summary(self, record_id, summary):
+        """Versioned rewrite of an L1+ summary; sync direct parent snapshots."""
+        summary = str(summary or "").strip()
+        if not summary:
+            raise ValueError("empty summary")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM records WHERE id=? AND deleted=0", (record_id,)
+            ).fetchone()
+            if (
+                not row
+                or int(row["level"] or 0) < 1
+                or int(row["permanent"] or 0)
+            ):
+                raise ValueError("archive not editable")
+            if str(row["summary"] or "") == summary:
+                db.commit()
+                return False
+            db.execute(
+                "INSERT INTO versions(kind,target,snapshot,reason,created) "
+                "VALUES ('record',?,?,?,?)",
+                (
+                    record_id,
+                    dump({k: row[k] for k in row.keys()}),
+                    "失态过滤：重写混合摘要",
+                    time.time(),
+                ),
+            )
+            db.execute(
+                "UPDATE records SET summary=?,search_body=?,revision=revision+1 "
+                "WHERE id=?",
+                (summary, search_body_of(summary), record_id),
+            )
+            # 父存档 content JSON 里嵌着子摘要文本，一并更新避免 include_content 读回旧文。
+            for p in db.execute(
+                "SELECT parent FROM edges WHERE child=?", (record_id,)
+            ).fetchall():
+                parent_id = p["parent"]
+                prow = db.execute(
+                    "SELECT content FROM records WHERE id=?", (parent_id,)
+                ).fetchone()
+                if not prow:
+                    continue
+                try:
+                    items = json.loads(prow["content"] or "[]")
+                except Exception:
+                    continue
+                if not isinstance(items, list):
+                    continue
+                changed = False
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("id")) == record_id:
+                        item["content"] = summary
+                        changed = True
+                if changed:
+                    db.execute(
+                        "UPDATE records SET content=?,revision=revision+1 WHERE id=?",
+                        (dump(items), parent_id),
+                    )
+            self.bump(db)
+            db.commit()
+        return True
+
     def ooc_cleanup(self, apply=False, sample_limit=8):
         """Scan/soft-delete OOC refusal residue in facts and L1+ archives.
 

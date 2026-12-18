@@ -34,6 +34,7 @@ from .contracts import (
     HIDDEN_SETTINGS,
     ConfigEdit,
     OocCleanup,
+    ArchiveCleanup,
     TrashPurge,
     TrashRestore,
     Edit,
@@ -7050,6 +7051,45 @@ class AlifeMemoryPlugin(BasePlugin):
         """扫描/清理失态残留：apply=false 只读预览；true 软删（回收站可还原）。"""
         value = await self.body(request, OocCleanup)
         return await self.store.call("ooc_cleanup", bool(value.apply))
+
+    @register.api(method="POST", path="/maintenance/ooc/review", auth=True)
+    async def api_ooc_review(self):
+        """用审计模型复核灰区事实（按批、限量；每批走原审计契约与版本）。"""
+        if not self.runtime_settings().enabled:
+            raise HTTPException(409, "记忆系统已暂停")
+        cfg = self.runtime_settings()
+        batch_size = max(1, min(50, int(getattr(cfg, "audit_batch", 20) or 20)))
+        totals = {"scanned": 0, "keep": 0, "correct": 0, "merge": 0, "retract": 0}
+        batches = 0
+        try:
+            while batches < 5:
+                rows = await self.store.call("ooc_gray_facts", batch_size)
+                if not rows:
+                    break
+                counts = await self.engine.audit(
+                    rows[0].get("sid") or "", candidates=rows
+                )
+                for key in totals:
+                    if isinstance(counts.get(key), int):
+                        totals[key] += counts[key]
+                batches += 1
+                if len(rows) < batch_size:
+                    break
+        except Exception as exc:
+            logger.warning("[记忆·Z] 灰区审计复核失败：%s", type(exc).__name__)
+            raise HTTPException(502, "审计模型复核失败，请稍后重试") from None
+        return {"ok": True, "batches": batches, **totals}
+
+    @register.api(method="POST", path="/maintenance/ooc/archives/rewrite", auth=True)
+    async def api_ooc_archive_rewrite(self, request: Request):
+        """预览/应用混合 L1+ 摘要重写（只删失态句，版本可恢复）。"""
+        value = await self.body(request, ArchiveCleanup)
+        try:
+            return await self.engine.rewrite_mixed_archive(
+                str(value.id or "").strip(), preview=not value.apply
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @register.api(method="POST", path="/maintenance/names", auth=True)
     async def api_repair_names(self):

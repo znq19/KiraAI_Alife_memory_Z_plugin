@@ -312,6 +312,17 @@ class OocCleanup(Strict):
     apply: bool = False
 
 
+class ArchiveCleanup(Strict):
+    """维护面板：预览/应用混合摘要重写（只删失态句，其余信息保留）。"""
+
+    apply: bool = False
+    id: str = Field(default="", max_length=200)
+
+
+class ArchiveClean(Strict):
+    summary: Text
+
+
 class TrashRestore(Strict):
     kind: Literal["fact", "record", "cold"]
     target: Short

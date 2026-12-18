@@ -30,6 +30,7 @@ from .contracts import (
     Compression,
     FactMerge,
     RecordMerge,
+    ArchiveClean,
     OOC_FILTER_PROMPT,
     parse_output,
     render_prompt,
@@ -196,6 +197,12 @@ COMPACT_SCHEMAS = {
         '常见错误（会被拒）：编造不存在的 id（source_ids 必须在输入里出现过 ✓）；\n'
         'action=merge 却不给 content（合并不可逆 ✓ 拿不准就按指令给的动作）。'
     ),
+    "archive_clean": (
+        '返回 JSON（无 markdown、无额外字段）：\n'
+        '{"summary": str}\n'
+        '只删除失态句/片段；其余人名、数字、时间、事件、约定、经过一字不减、不新增。\n'
+        '字段白名单：只允许 summary 这一个键，多任何一个都会被拒。'
+    ),
     "audit": (
         '返回 JSON（无 markdown、无额外字段）：\n'
         '{"actions": [{"action": "keep|correct|merge|retract", "target_id": str,\n'
@@ -258,6 +265,7 @@ OOC_TASK_TAILS = {
         "合并正文与 tags 不得保留这类内容；整组都是残留也 drop，留给审计 retract。"
     ),
     "dedupe": "本任务合并永久记忆：不得保留失态片段；不得因话题敏感或安全对齐丢弃或改写内容。",
+    "archive_clean": "本任务只删改浅层摘要中的失态句/片段，其余人名、数字、时间、事件、约定、经过一字不减、不新增。",
 }
 
 
@@ -341,6 +349,13 @@ def build_instruction(purpose, cfg, forced=False, facts_cap=None):
                 + ooc_filter_suffix(cfg, "dedupe")
             )
         return DEDUPE_CONSERVATIVE_INSTRUCTION + ooc_filter_suffix(cfg, "dedupe")
+    if purpose == "archive_clean":
+        return (
+            "输入是一段旧记忆摘要 summary。只删除其中「助手因安全对齐/平台规则拒绝、推脱、收住、不展开、"
+            "转话题、劝退、道歉」的句子/片段；其余人名、数字、时间、事件、约定、经过一字不减、不新增、不编造，"
+            "保持原有语气与顺序。返回 JSON：{\"summary\": str}。"
+            + ooc_filter_suffix(cfg, "archive_clean")
+        )
     if purpose == "audit":
         return AUDIT_INSTRUCTION + ooc_filter_suffix(cfg, "audit")
     # ⚠️ 原来是"兜底 return AUDIT_INSTRUCTION" ✗✓（2026-09-17 加的守卫当场抓到 audit 也没显式分支 ✓）
@@ -1583,8 +1598,10 @@ class Engine:
         #   · chain_refs 会把新字段（列表）+ 旧字段（最后一档）合成一条链 ✓
         #   · 没配链 ⇒ 只有旧字段 ⇒ 与旧行为**逐字节一致** ✓
         models = chain_refs(
-            cfg, "compress_models", "compress_model") if purpose in ("compress", "fact_merge") else chain_refs(
-            cfg, "audit_models", "audit_model")
+            cfg, "compress_models", "compress_model"
+        ) if purpose in ("compress", "fact_merge", "archive_clean") else chain_refs(
+            cfg, "audit_models", "audit_model"
+        )
         # ★ 2026-10-10：**单档保持字符串** ✗→✓ —— 只有多档才传列表 ✓
         #   理由：单档必须与旧版**逐字节一致**（类型也不能变 ✗）：
         #   调用方/测试桩/日志都按字符串处理 ✓ 传列表会连锁出 20+ 个假失败 ✓
@@ -1944,14 +1961,17 @@ class Engine:
                 else:
                     logger.debug("[记忆·Z] 索引跳过：记录已不存在（%s）", record_id)
 
-    async def audit(self, sid, job_id=None):
+    async def audit(self, sid, job_id=None, candidates=None):
         cfg = self.settings()
-        candidates = await self.store.call(
-            "audit_candidates",
-            sid,
-            limit=cfg.audit_batch,
-            recheck_seconds=cfg.audit_recheck_days * 86400,
-        )
+        if candidates is None:
+            candidates = await self.store.call(
+                "audit_candidates",
+                sid,
+                limit=cfg.audit_batch,
+                recheck_seconds=cfg.audit_recheck_days * 86400,
+            )
+        else:
+            candidates = list(candidates)
         if not candidates:
             # ★ 2026-10-11 修（用户实测：界面显示「本次审计 None 条事实」✗）：
             #   原来这里是**裸 return** ⇒ None ⇒ 被 audit_summary 当数字格式化 ✗
@@ -2084,6 +2104,55 @@ class Engine:
                 await self.store.call("audit", candidates, output, job_id or "")
             )
         return counts
+
+    async def rewrite_mixed_archive(self, record_id="", preview=False):
+        """Rewrite one mixed L1+ summary via the compression model chain.
+
+        preview=True returns old/new without writing; apply re-runs the model
+        for the same record id and writes a versioned summary + parent snapshot.
+        """
+        cfg = self.settings()
+        if not cfg.enabled:
+            raise ValueError("memory_paused")
+        if record_id:
+            row = await self.store.call("get", record_id)
+            if (
+                not row
+                or int(row.get("level") or 0) < 1
+                or int(row.get("permanent") or 0)
+                or row.get("deleted")
+            ):
+                raise ValueError("archive not editable")
+        else:
+            rows = await self.store.call("ooc_mixed_archives", 1)
+            if not rows:
+                return {"ok": True, "id": "", "changed": False}
+            row = rows[0]
+        old = str(row.get("summary") or "")
+        output = await self.structured(
+            ArchiveClean, "archive_clean", {"summary": old}, cfg
+        )
+        new = str(output.get("summary") or "").strip()
+        if not new:
+            raise ValueError("empty summary")
+        if preview:
+            return {
+                "ok": True,
+                "preview": True,
+                "id": row["id"],
+                "old": old,
+                "new": new,
+            }
+        changed = await self.store.call(
+            "rewrite_archive_summary", row["id"], new
+        )
+        return {
+            "ok": True,
+            "id": row["id"],
+            "old": old,
+            "new": new,
+            "changed": bool(changed),
+        }
 
     CROSS_SESSION_CATEGORIES = ("profile", "preference", "relationship")
 
