@@ -580,3 +580,22 @@ class TestSelfSourcePreference(Base):
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["用户自称助手"] == "qq:u"
         assert subjects["助手喜欢猫"] == "self"
+
+
+class TestUserOnlyAboutAssistant(Base):
+    def test_user_talking_about_assistant_maps_to_self(self):
+        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
+        names = {"self": "我", "qq:u": "小明"}
+        aliases = {"小明": {"qq:u"}}
+        assert eng.resolve_subject_value("助手自己", names, aliases, allow_self=False) == "self"
+        assert eng.resolve_subject_value("助手", names, aliases, allow_self=False) == "self"
+        assert eng.resolve_subject_value("我", names, aliases, allow_self=False) == "我"
+
+    def test_storage_normalize_user_fact_about_assistant(self):
+        recs = self.add_records(["user"])
+        a = self.add_fact(subject="助手自己", content="用户说助手喜欢草莓", source_ids=[recs[0]])
+        b = self.add_fact(subject="我", content="用户今年十八岁", source_ids=[recs[0]])
+        self.store.normalize_fact_subjects()
+        subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
+        assert subjects["用户说助手喜欢草莓"] == "self"
+        assert subjects["用户今年十八岁"] == "qq:u"

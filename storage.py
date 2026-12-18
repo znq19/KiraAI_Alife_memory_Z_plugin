@@ -2914,6 +2914,16 @@ class Store:
                         )
                     ):
                         return identity.SELF
+                    if (
+                        not allow_self
+                        and not hygiene.is_first_person_alias(raw)
+                        and (
+                            hygiene.is_strong_self_alias(raw)
+                            or not (matched - {identity.SELF})
+                        )
+                    ):
+                        # user-only evidence talking ABOUT the assistant
+                        return identity.SELF
                     # user-only evidence: do not let self steal 「我」
                     matched.discard(identity.SELF)
                 if key in extra_names and all_bot and matched <= {identity.SELF}:
@@ -2960,7 +2970,7 @@ class Store:
                     resolved = resolve(value, all_bot, allow_self)
                     if (
                         not allow_self
-                        and hygiene.is_self_alias(value)
+                        and hygiene.is_first_person_alias(value)
                         and resolved == str(value or "").strip()
                         and fallback_speaker
                     ):

@@ -1187,6 +1187,14 @@ class Engine:
                 ):
                     return identity.SELF
             else:
+                # User-only evidence: 「我」 is normally the user speaker, while
+                # assistant-reference words (助手自己/self/助手/bot…) are about
+                # the assistant (unless a real same-named user owns role words).
+                if not hygiene.is_first_person_alias(value) and (
+                    hygiene.is_strong_self_alias(value)
+                    or not (matched_alias - {identity.SELF})
+                ):
+                    return identity.SELF
                 matched_alias.discard(identity.SELF)
         if aliases:
             matched = matched_alias
@@ -1884,7 +1892,7 @@ class Engine:
                         )
                         if (
                             not allow_self
-                            and hygiene.is_self_alias(raw_subject)
+                            and hygiene.is_first_person_alias(raw_subject)
                             and fact["subject"] == bare_id(raw_subject)
                         ):
                             # 用户来源事实被误写成「我」：归到唯一真实发言人 id，

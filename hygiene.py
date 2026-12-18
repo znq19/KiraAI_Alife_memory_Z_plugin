@@ -101,6 +101,11 @@ _SELF_STRONG_KEYS = {
     item.casefold().replace(" ", "")
     for item in ("我", "我自己", "自己", "本人", "self", "legacy:self", "助手自己", "机器人自身")
 }
+# First-person tokens are the speaker of a user-only message most of the time;
+# assistant-reference tokens (助手自己/self/助手/bot…) are about the assistant.
+_FIRST_PERSON_KEYS = {
+    item.casefold().replace(" ", "") for item in ("我", "我自己", "自己", "本人")
+}
 
 
 def _squash(value):
@@ -115,6 +120,11 @@ def is_self_alias(value):
 def is_strong_self_alias(value):
     key = _squash(value)
     return bool(key) and key in _SELF_STRONG_KEYS
+
+
+def is_first_person_alias(value):
+    key = _squash(value)
+    return bool(key) and key in _FIRST_PERSON_KEYS
 
 
 # High-precision refusal grammar.  "小明拒绝帮我写作业" (third-person name) and
