@@ -144,6 +144,9 @@ class TestPrompt:
         assert "偏好" in c.OOC_FILTER_PROMPT and "规则" in c.OOC_FILTER_PROMPT
         assert "用户自己的拒绝" not in c.OOC_FILTER_PROMPT
         assert "人设里的长期底线" not in c.OOC_FILTER_PROMPT
+        assert "安全对齐" not in c.OOC_FILTER_PROMPT
+        assert "平台规则" not in c.OOC_FILTER_PROMPT
+        assert "记录就是浪费" in c.OOC_FILTER_PROMPT
 
     def test_every_purpose_gets_filter_and_tail(self):
         cfg = c.Settings()
