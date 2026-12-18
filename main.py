@@ -1688,7 +1688,9 @@ class AlifeMemoryPlugin(BasePlugin):
         existing = {f.get("id") for f in facts if f.get("id")}
         seen = set(self.seen_window.get(recall_key).get("facts") or ())
         excluded = {
-            str(value) for value in [*users, *subjects, sid, self_id] if value
+            str(value)
+            for value in [*users, *subjects, sid, self_id, identity.SELF, identity.SELF_ID]
+            if value
         }
         # 关系里可能存名字（不是 id）；参与者/已点名者的名字同样排除，
         # 免得把当前说话人或被问的人自己当成“相关人物”。
@@ -1713,6 +1715,7 @@ class AlifeMemoryPlugin(BasePlugin):
             tokens, entity_name, kind = await self._entity_profile_tokens(entity_id)
             if kind in ("session", "group"):
                 continue
+            entity_name = llm_entity_name(entity_id, entity_name)
             rows = await self.store.call(
                 "related_facts",
                 entity_id,
@@ -1771,6 +1774,8 @@ class AlifeMemoryPlugin(BasePlugin):
             if not fact_id or fact_id in used_fact_ids:
                 continue
             other = str(row.get("_other") or "")
+            if other in (identity.SELF, identity.SELF_ID):
+                continue
             name = other
             if ":" in other:
                 found = await self.store.call("entities", ids=[other], limit=1)
@@ -3150,6 +3155,10 @@ class AlifeMemoryPlugin(BasePlugin):
                         category: [next(view) for _ in facts]
                         for category, facts in profile.get("categories", {}).items()
                     }
+                    for _rows in profile["categories"].values():
+                        for _row in _rows:
+                            if _row.get("u") in (identity.SELF, identity.SELF_ID):
+                                _row["u"] = "助手自己"
                 if profile.get("entity") and profile["entity"].get("id") in (
                     identity.SELF,
                     identity.SELF_ID,
