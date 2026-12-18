@@ -33,6 +33,7 @@ from .logfmt import provider_log_brief
 from .contracts import (
     HIDDEN_SETTINGS,
     ConfigEdit,
+    OocCleanup,
     TrashPurge,
     TrashRestore,
     Edit,
@@ -405,6 +406,13 @@ MEMORY_RULES = (
     "其余交给事实库。"
 )
 
+
+
+def llm_entity_name(entity_id, name):
+    """LLM-facing display name for entities (UI still shows「我」for self)."""
+    if entity_id in (identity.SELF, identity.SELF_ID):
+        return "助手自己"
+    return name
 
 
 def memory_rules(view=None):
@@ -1173,6 +1181,17 @@ class AlifeMemoryPlugin(BasePlugin):
         self._build_aux()
         return changed
 
+    async def _rescan_duplicates_after_identity(self):
+        """One-shot after identity repair: flag same-subject duplicates per session."""
+        sessions = list(getattr(self, "_identity_rescan_sessions", []) or [])
+        for sid in sessions:
+            try:
+                await self.engine.queue_fact_merges(sid, 0)
+            except Exception:
+                logger.debug(
+                    "[记忆·Z] 身份归一后重复扫描失败：%s", sid, exc_info=True
+                )
+
     async def initialize(self):
         # ★ 2026-09-18：启动时**自报版本与加载目录** ✓
         #   用户反馈"明明装了新版，日志却还是旧文案" ⇒ 绝大多数是**安装目录里是旧文件**
@@ -1248,6 +1267,41 @@ class AlifeMemoryPlugin(BasePlugin):
         except Exception:
             logger.exception("[记忆·Z] 身份规范化未完成，将在下次启动或首次对话重试")
             self.identity_settled = False
+        # v2.25.0：一次性存量修复（幂等）—— self 主体/关系端点统一 + 标签/关系去重限量
+        self._identity_rescan_sessions = []
+        try:
+            if str(await self.store.call("get_state", "hygiene_v1") or "") != "1":
+                extra_self = []
+                try:
+                    state_self_id = str(
+                        await self.store.call("get_state", "self_id") or ""
+                    ).strip()
+                    if state_self_id:
+                        extra_self.append(state_self_id)
+                except Exception:
+                    pass
+                try:
+                    persona = await self.ctx.persona_mgr.get_persona()
+                    persona_name = str(getattr(persona, "name", "") or "").strip()
+                    if persona_name:
+                        extra_self.append(persona_name)
+                except Exception:
+                    pass
+                norm = await self.store.call("normalize_fact_subjects", extra_self)
+                fields = await self.store.call("normalize_fact_fields")
+                await self.store.call("set_state", "hygiene_v1", "1")
+                self._identity_rescan_sessions = list(norm.get("sessions") or [])
+                if norm.get("facts") or norm.get("relations"):
+                    logger.info(
+                        "[记忆·Z] 存量身份归一：%d 条事实、%d 条关系（self 修正 %d）；"
+                        "标签/关系规范化 %d 条",
+                        norm.get("facts", 0),
+                        norm.get("relations", 0),
+                        norm.get("self_fixed", 0),
+                        fields.get("facts", 0),
+                    )
+        except Exception as exc:
+            logger.warning("[记忆·Z] 存量身份/标签规范化跳过（%s）", exc)
         self.engine = Engine(
             self.store, self.runtime_settings, self.model_call, self.embed, self.notice
         )
@@ -1256,6 +1310,8 @@ class AlifeMemoryPlugin(BasePlugin):
         #   seen 只记得"我给过" ✗ 不知道上下文是否已被压掉 ⇒ 压缩后放行 ✓
         #   （可选回调 + 内部全包异常 ✓ 绝不影响压缩本身 ✓）
         self.engine.on_compressed = self._on_compressed
+        if self._identity_rescan_sessions:
+            asyncio.create_task(self._rescan_duplicates_after_identity())
         # 后台迁移：不阻塞插件加载；迁移期间记忆功能由 migration_blocked 暂停。
         self.migration_task = asyncio.create_task(self.migrate())
         asyncio.create_task(self.build_search_index())
@@ -3082,6 +3138,11 @@ class AlifeMemoryPlugin(BasePlugin):
                         category: [next(view) for _ in facts]
                         for category, facts in profile.get("categories", {}).items()
                     }
+                if profile.get("entity") and profile["entity"].get("id") in (
+                    identity.SELF,
+                    identity.SELF_ID,
+                ):
+                    profile["entity"]["name"] = "助手自己"
                 profiles.append(profile)
         # v2.18.74：主动召回（GetProfile）也吃 JEV —— 按当前对话重排事实
         # 2026-09-25：先扩池（×3）⇒ 重排后按类别**截回原条数** ✓
@@ -3670,26 +3731,43 @@ class AlifeMemoryPlugin(BasePlugin):
         ]
 
         # 基础码表：保持原有 id 集合、原有顺序、原有 limit=30 的行为。
+        self_subject_used = any(
+            str(f.get("subject") or "") == identity.SELF for f in facts
+        ) or any(
+            isinstance(rel, dict)
+            and identity.SELF in (rel.get("subject"), rel.get("object"))
+            for f in facts
+            for rel in (f.get("verified_relations") or f.get("relations") or [])
+        )
+        base_ids = {
+            sid,
+            *users,
+            *(u for r in related_rows for u in r["users"]),
+            *(r["sid"] for r in related_rows),
+            *(f["sid"] for f in facts),
+        }
+        if self_subject_used:
+            base_ids.add(identity.SELF)
         base_names = []
         for n in await self.store.call(
             "entities",
-            ids={
-                sid,
-                *users,
-                *(u for r in related_rows for u in r["users"]),
-                *(r["sid"] for r in related_rows),
-                *(f["sid"] for f in facts),
-            },
+            ids=base_ids,
             limit=30,
         ):
-            item = {"id": n["id"], "name": n["name"]}
-            aliases = [a for a in dict.fromkeys(h["name"] for h in n["history"]) if a][:3]
-            if aliases:
+            item = {"id": n["id"], "name": llm_entity_name(n["id"], n["name"])}
+            aliases = [
+                a for a in dict.fromkeys(h["name"] for h in n["history"]) if a
+            ][:3]
+            if aliases and n["id"] not in (identity.SELF, identity.SELF_ID):
                 item["aliases"] = aliases
             base_names.append(item)
         # 只补「模型真的会拿来解释短码」的 id：点名实体 + 关系端点。
         # 不补所有事实主体（否则 10 个路人会把码表撑大，反而更费 token）。
         extra_ids = {str(value) for value in subjects if value}
+        if self_subject_used and identity.SELF not in {
+            n["id"] for n in base_names
+        }:
+            extra_ids.add(identity.SELF)
         for fact in facts:
             # 同会话事实的发言人不在行里渲染；只有跨会话行会显示
             # `说话人@会话`，这时才需要补名字，避免无谓撑大码表。
@@ -3711,11 +3789,11 @@ class AlifeMemoryPlugin(BasePlugin):
                 "entities", ids=extra_ids,
                 limit=max(1, min(20, len(extra_ids))),
             ):
-                item = {"id": n["id"], "name": n["name"]}
+                item = {"id": n["id"], "name": llm_entity_name(n["id"], n["name"])}
                 aliases = [a for a in dict.fromkeys(
                     h["name"] for h in n["history"] if h.get("name")
                 )][:3]
-                if aliases:
+                if aliases and n["id"] not in (identity.SELF, identity.SELF_ID):
                     item["aliases"] = aliases
                 extra_names.append(item)
         name_by_id = {n["id"]: n for n in base_names}
@@ -6966,6 +7044,12 @@ class AlifeMemoryPlugin(BasePlugin):
             "remaining": len(await self.store.call("refreshable_names", 200)),
             "scanned": len(ids[:200]),
         }
+
+    @register.api(method="POST", path="/maintenance/ooc", auth=True)
+    async def api_ooc_cleanup(self, request: Request):
+        """扫描/清理失态残留：apply=false 只读预览；true 软删（回收站可还原）。"""
+        value = await self.body(request, OocCleanup)
+        return await self.store.call("ooc_cleanup", bool(value.apply))
 
     @register.api(method="POST", path="/maintenance/names", auth=True)
     async def api_repair_names(self):

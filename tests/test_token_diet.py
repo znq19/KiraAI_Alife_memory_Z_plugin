@@ -253,7 +253,7 @@ class AuditPayloadTests(unittest.TestCase):
         self.assertEqual(
             set(payload["facts"][0]),
             {"id", "sid", "subject", "category", "content", "reason", "relations",
-             "importance"},
+             "tags", "scenario", "importance"},
         )
         self.assertNotIn("sources", json.dumps(payload))
         self.assertEqual(set(payload["evidence"][0]), {"content", "t"})

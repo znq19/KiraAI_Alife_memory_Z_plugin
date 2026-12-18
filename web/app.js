@@ -97,6 +97,8 @@ const fields = {
   proactive_interval: "主动感知间隔（秒）",
   proactive_sessions: "主动感知会话",
   compress_instruction: "压缩补充要求",
+  ooc_filter_enabled: "安全对齐失态过滤",
+  ooc_filter_prompt: "失态过滤提示词",
   fact_merge_enabled: "写入时自动合并事实",
   fact_merge_threshold: "事实合并触发阈值",
   fact_merge_soft_chars: "事实合并字数（提示词）",
@@ -3171,8 +3173,11 @@ const displayNames = {};
 //   ⇒ 统一解析成名字显示 ✓ 原始 ID 放进 title 备查 ✓
 //   ⚠️ 必须在**模块作用域**定义 ✓（早前版本误放在某个函数里 ⇒ 别处调用会 ReferenceError ✓）
 
-const nameOf = (value) => displayNames[String(value == null ? "" : value)] ||
-  String(value == null ? "" : value);
+const nameOf = (value) => {
+  const v = String(value == null ? "" : value);
+  if (v === "self" || v === "legacy:self") return "我";
+  return displayNames[v] || v;
+};
 
 // 名字表是"打开名字页才加载"的 ✗ ⇒ 画像页可能还没数据 ✓
 // 这里做一次**静默补载** ✓：拿不到就退回原始 ID ✓（绝不影响主流程 ✓）
@@ -3189,7 +3194,7 @@ async function ensureNames() {
 }
 const fixedLabels = {
   global: "全局记忆",
-  self: "机器人自身",
+  self: "我",
   unscoped: "未分类 · 来源会话未确定",
 };
 const kindLabel = (kind) =>
@@ -3201,6 +3206,7 @@ const kindLabel = (kind) =>
         ? "全局记忆"
         : "会话 / 群";
 const displayLabel = (id) => {
+  if (id === "self" || id === "legacy:self") return "我";
   const name = displayNames[id] || fixedLabels[id];
   return name ? name + " · " + id : id;
 };
@@ -3366,6 +3372,57 @@ $("#searchNames").onclick = () =>
   guard(() => {
     nameOffset = 0;
     return loadNames();
+  });
+function oocSummary(report, applied) {
+  const facts = report.facts || {};
+  const archives = report.archives || {};
+  const removed = report.removed || {};
+  const parts = [
+    "确定失态事实 " + (facts.tier_a ?? 0) + " 条",
+    "灰区待复核 " + (facts.tier_b ?? 0) + " 条",
+    "纯失态摘要 " + (archives.pure ?? 0) + " 条",
+    "混合摘要 " + (archives.mixed ?? 0) + " 条",
+  ];
+  if (applied) {
+    parts.push(
+      "已移入回收站：事实 " + (removed.facts ?? 0) + " 条、摘要 " + (removed.archives ?? 0) + " 条",
+    );
+  }
+  return parts.join(" · ");
+}
+$("#oocScan").onclick = () =>
+  guard(async () => {
+    const button = $("#oocScan");
+    button.disabled = true;
+    try {
+      const report = await api("/maintenance/ooc", { apply: false });
+      const samples = [
+        ...(report.facts?.samples_a || []),
+        ...(report.facts?.samples_b || []),
+        ...(report.archives?.samples_pure || []),
+        ...(report.archives?.samples_mixed || []),
+      ]
+        .slice(0, 4)
+        .map((x) => x.content);
+      $("#oocHint").textContent =
+        "扫描完成：" + oocSummary(report, false) +
+        (samples.length ? "；示例：" + samples.join(" / ") : "");
+    } finally {
+      button.disabled = false;
+    }
+  });
+$("#oocClean").onclick = () =>
+  guard(async () => {
+    if (!confirm("把扫描到的失态事实与纯失态摘要移入回收站？可随时还原；混合摘要和永久记忆不会被改动。")) return;
+    const button = $("#oocClean");
+    button.disabled = true;
+    try {
+      const report = await api("/maintenance/ooc", { apply: true });
+      $("#oocHint").textContent = "清理完成：" + oocSummary(report, true);
+      await poll();
+    } finally {
+      button.disabled = false;
+    }
   });
 $("#repairNames").onclick = () =>
   guard(async () => {

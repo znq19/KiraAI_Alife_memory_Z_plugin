@@ -49,7 +49,7 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="style.css?v=2.24.0" />
+    <link rel="stylesheet" href="style.css?v=2.25.0" />
   </head>
   <body>
     <div class="ambient" aria-hidden="true">
@@ -341,6 +341,13 @@
               >
             </div>
             <div class="row" style="margin-top: 10px">
+              <button id="oocScan">扫描失态记忆</button>
+              <button id="oocClean">清理失态记忆</button>
+              <small class="muted" id="oocHint"
+                >安全对齐造成的拒绝/推脱/转话题/道歉残留；先扫描预览，再清理（只移入回收站，可还原；永久记忆不处理）</small
+              >
+            </div>
+            <div class="row" style="margin-top: 10px">
               <button id="purgeBootstrap">清理历史播种记录</button>
               <small class="muted" id="purgeBootstrapHint"
                 >安装插件时抄进记忆库的旧对话；与会话合并/压缩插件同装时可能把别人的经历记成本会话，可一键清除（原文保留）</small
@@ -557,7 +564,7 @@
     </dialog>
     <div id="toast" class="hide" role="status"></div>
     <script src="/plugin-bridge.js"></script>
-    <script src="graph.js?v=2.24.0"></script>
-    <script src="app.js?v=2.24.0"></script>
+    <script src="graph.js?v=2.25.0"></script>
+    <script src="app.js?v=2.25.0"></script>
   </body>
 </html>

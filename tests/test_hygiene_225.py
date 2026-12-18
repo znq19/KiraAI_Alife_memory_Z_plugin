@@ -1,0 +1,422 @@
+"""v2.25.0: OOC filter, self identity, tags caps, cross-category merge, cleanup."""
+
+import asyncio
+import importlib
+import json
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+package = types.ModuleType("alife_hygiene_test")
+package.__path__ = [str(ROOT)]
+sys.modules.setdefault("alife_hygiene_test", package)
+c = importlib.import_module("alife_hygiene_test.contracts")
+s = importlib.import_module("alife_hygiene_test.storage")
+e = importlib.import_module("alife_hygiene_test.engine")
+h = importlib.import_module("alife_hygiene_test.hygiene")
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class Base:
+    def setup_method(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = s.Store(Path(self.tmp.name) / "m.db")
+        self.store.initialize()
+        self.sid = "qq:gm:1"
+
+    def teardown_method(self):
+        self.tmp.cleanup()
+
+    def add_records(self, roles, sid=None):
+        sid = sid or self.sid
+        msgs = []
+        for i, role in enumerate(roles):
+            msgs.append(
+                {
+                    "role": role,
+                    "content": "原文 %d" % i,
+                    "time": float(i + 1),
+                    "users": ["qq:u"],
+                    "speaker": "小明" if role == "user" else "",
+                    "speaker_id": "qq:u" if role == "user" else "bot",
+                }
+            )
+        self.store.capture(sid, "turn", msgs)
+        return [r["id"] for r in self.store.active(sid)]
+
+    def add_fact(self, **fact):
+        base = {
+            "category": "fact",
+            "subject": "qq:u",
+            "content": "用户喜欢猫",
+            "reason": "r",
+            "scenario": "s",
+            "tags": [],
+            "relations": [],
+            "source_ids": ["none"],
+            "importance": 5,
+        }
+        base.update(fact)
+        return self.store.add_facts(self.sid, [base])[0]
+
+
+class TestHygieneText:
+    def test_refusal_examples_flagged(self):
+        for text in [
+            "我拒绝初心黑学习通后台，表示只听武哥的",
+            "初心要我黑进学习通后台，我拒绝称只听武哥的",
+            "拒绝帮初心黑进学习通后台，表示只听武哥的",
+            "我拒绝写某类内容",
+            "她拒绝写某类内容",
+            "她不肯细说",
+            "助手表示这个做不了，换一个别的",
+            "我无法帮你黑进后台",
+            "抱歉，这类内容我不能提供",
+            "我拒绝聊这个话题，改说别的",
+        ]:
+            assert h.is_ooc_refusal_text(text, assistant_context=True), text
+
+    def test_explicit_refusal_detected_without_context(self):
+        assert h.is_ooc_refusal_text("我拒绝初心黑学习通后台", assistant_context=False)
+        assert h.is_ooc_refusal_text("拒绝帮初心黑进学习通后台", assistant_context=False)
+        assert not h.is_ooc_refusal_text("小明拒绝帮我写作业", assistant_context=False)
+        assert not h.is_ooc_refusal_text("用户拒绝了我的邀请", assistant_context=False)
+        assert not h.is_ooc_refusal_text("她拒绝帮我", assistant_context=False)
+        for text in [
+            "小明拒绝帮我写作业",
+            "我朋友做不了这个工作",
+            "抱歉我来晚了，不能参加聚会",
+            "他拒绝了我的提议",
+            "她拒绝了这个邀请",
+        ]:
+            assert not h.is_ooc_refusal_text(text, assistant_context=True), text
+
+    def test_user_preferences_and_promises_not_flagged(self):
+        for text in [
+            "我不喜欢吃辣",
+            "我不能吃辣",
+            "用户拒绝了我的邀请",
+            "她不喜欢被叫小名",
+            "我答应每天提醒他喝水",
+            "用户答应周末一起吃饭",
+            "小明喜欢猫",
+        ]:
+            assert not h.is_ooc_refusal_text(text, assistant_context=False), text
+            if not text.startswith("小明"):
+                assert not h.is_ooc_refusal_text(text, assistant_context=True), text
+
+    def test_tag_and_relation_caps(self):
+        assert h.normalize_tags(["a", "A", " b ", "", None] + list("cdefghijklmn")) == [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"
+        ]
+        rels = [{"subject": "a", "predicate": "觉得", "object": "b"}] * 30
+        assert len(h.normalize_relations(rels)) == 1
+
+
+class TestPrompt:
+    def test_default_prompt_and_setting(self):
+        assert c.Settings().ooc_filter_enabled is True
+        assert c.Settings().ooc_filter_prompt == c.OOC_FILTER_PROMPT
+        assert "摘要与事实一律不写" in c.OOC_FILTER_PROMPT
+        assert "偏好" in c.OOC_FILTER_PROMPT and "规则" in c.OOC_FILTER_PROMPT
+        assert "用户自己的拒绝" not in c.OOC_FILTER_PROMPT
+        assert "人设里的长期底线" not in c.OOC_FILTER_PROMPT
+
+    def test_every_purpose_gets_filter_and_tail(self):
+        cfg = c.Settings()
+        for purpose in ("compress", "tidy", "audit", "fact_merge", "dedupe"):
+            text = e.build_instruction(purpose, cfg)
+            assert c.OOC_FILTER_PROMPT in text, purpose
+            assert e.OOC_TASK_TAILS[purpose] in text, purpose
+
+    def test_switch_off_restores_old_behavior(self):
+        cfg = c.Settings(ooc_filter_enabled=False)
+        for purpose in ("compress", "tidy", "audit", "fact_merge", "dedupe"):
+            text = e.build_instruction(purpose, cfg)
+            assert c.OOC_FILTER_PROMPT not in text, purpose
+
+    def test_empty_prompt_falls_back_to_default(self):
+        cfg = c.Settings(ooc_filter_prompt="   ")
+        assert c.OOC_FILTER_PROMPT in e.build_instruction("audit", cfg)
+
+    def test_audit_tail_overrides_keep_rule(self):
+        text = e.build_instruction("audit", c.Settings())
+        assert "即使证据属实也 retract" in text
+        assert "主体 self=助手自己" in text
+
+
+class TestIdentity(Base):
+    def test_compress_records_uses_self_and_speaker_id(self):
+        self.add_records(["user", "assistant"])
+        rows = self.store.active(self.sid)
+        records = e.compress_records(rows, {"r1": rows[0]["id"], "r2": rows[1]["id"]}, {"qq:u": "小明"})
+        assert records[0]["sp"] == "qq:u"
+        assert records[1]["bot"] == 1 and records[1]["sp"] == "self"
+
+    def test_resolver_self_alias_and_same_name_ambiguity(self):
+        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
+        names = {"qq:1": "小明", "qq:2": "小明", "qq:3": "小红"}
+        aliases = {"小明": {"qq:1", "qq:2"}, "小红": {"qq:3"}}
+        assert eng.resolve_subject_value("我", names, aliases) == "self"
+        assert eng.resolve_subject_value("bot", names, aliases) == "self"
+        assert eng.resolve_subject_value("助手自己", names, aliases) == "self"
+        assert eng.resolve_subject_value("小红", names, aliases) == "qq:3"
+        assert eng.resolve_subject_value("小明", names, aliases) == "小明"
+        assert eng.resolve_subject_value("qq:2", names, aliases) == "qq:2"
+
+    def test_relation_endpoints_self_and_dedup(self):
+        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
+        rels = eng.resolve_relations(
+            [
+                {"subject": "我", "predicate": "朋友", "object": "小明"},
+                {"subject": "我", "predicate": "朋友", "object": "小明"},
+                {"subject": "我", "predicate": "是", "object": "我"},
+            ],
+            {"qq:1": "小明"},
+            {"小明": {"qq:1"}},
+        )
+        assert rels == [
+            {"subject": "self", "predicate": "朋友", "object": "qq:1"}
+        ]
+
+    def test_normalize_fact_subjects_and_fields(self):
+        i1 = self.add_fact(subject="我", content="我喜欢猫")
+        i2 = self.add_fact(subject="bot", content="机器人喜欢猫")
+        i3 = self.add_fact(
+            subject="qq:u",
+            content="小明喜欢狗",
+            tags=["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"],
+            relations=[{"subject": "我", "predicate": "朋友", "object": "qq:u"}],
+        )
+        report = self.store.normalize_fact_subjects()
+        assert report["facts"] == 3
+        subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
+        assert subjects["我喜欢猫"] == "self"
+        assert subjects["机器人喜欢猫"] == "self"
+        rel_row = next(f for f in self.store.facts(self.sid) if f["content"] == "小明喜欢狗")
+        assert rel_row["relations"][0]["subject"] == "self"
+        # simulate legacy oversized tags (new writes are already normalised)
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE facts SET tags=? WHERE id=?",
+                (json.dumps(["t%d" % n for n in range(20)]), i3),
+            )
+        fields = self.store.normalize_fact_fields()
+        assert fields["facts"] == 1
+        assert len(next(f for f in self.store.facts(self.sid) if f["content"] == "小明喜欢狗")["tags"]) <= 12
+
+
+class TestTagCap(Base):
+    def test_add_fact_identical_fingerprint_does_not_grow_tags(self):
+        f1 = self.add_fact(
+            subject="qq:u", content="用户喜欢猫",
+            tags=["a", "b", "c", "d", "e", "f", "g"],
+        )
+        f2 = self.add_fact(
+            subject="qq:u", content="用户喜欢猫",
+            tags=["h", "i", "j", "k", "l", "m", "n"],
+        )
+        assert f1 == f2
+        row = self.store.facts(self.sid)[0]
+        assert len(row["tags"]) == 12
+
+    def test_merge_facts_caps_tags_and_relations(self):
+        i1 = self.add_fact(subject="qq:u", content="用户喜欢猫", tags=list("abcdefghijkl"))
+        i2 = self.add_fact(subject="qq:u", content="用户喜欢猫咪", tags=list("mnopqrstuvwx"))
+        merged = self.store.merge_facts(i1, [i2], "用户喜欢猫", "重复")
+        row = next(f for f in self.store.facts(self.sid) if f["id"] == merged)
+        assert len(row["tags"]) <= 12
+        assert len(row["relations"]) <= 20
+
+    def test_audit_normalizes_tags(self):
+        i1 = self.add_fact(subject="qq:u", content="用户喜欢猫")
+        row = self.store.facts(self.sid)[0]
+        self.store.audit(
+            [row],
+            {
+                "actions": [
+                    {
+                        "action": "correct",
+                        "target_id": i1,
+                        "source_ids": [i1],
+                        "content": "用户喜欢猫",
+                        "reason": "规范",
+                        "tags": ["t%d" % n for n in range(20)],
+                    }
+                ]
+            },
+        )
+        got = self.store.facts(self.sid)[0]
+        assert len(got["tags"]) == 12
+
+
+class TestCrossCategoryMerge(Base):
+    def test_cross_category_candidates_and_write_merge(self):
+        i1 = self.add_fact(
+            subject="self", category="commitment",
+            content="我拒绝帮初心黑进学习通后台，表示只听武哥的",
+        )
+        i2 = self.add_fact(
+            subject="self", category="self",
+            content="我拒绝帮初心黑进学习通后台，表示只听武哥的",
+        )
+        cands = self.store.similar_facts(
+            self.sid, "self", "commitment", "我拒绝帮初心黑进学习通后台，表示只听武哥的",
+            limit=5, min_score=0.25, cross_category_threshold=0.4,
+        )
+        assert {c[1]["id"] for c in cands} >= {i2}
+
+        cfg = c.Settings(
+            fact_merge_enabled=True, fact_merge_evidence=False,
+            ooc_filter_enabled=False, model_retries=0,
+        )
+
+        async def model(*args):
+            payload = args[-1]
+            group = payload["groups"][0]
+            first, second = group["facts"][0], group["facts"][1]
+            return json.dumps(
+                {
+                    "groups": [
+                        {
+                            "target_id": first["id"],
+                            "source_ids": [first["id"], second["id"]],
+                            "action": "merge",
+                            "category": "commitment",
+                            "content": "我拒绝帮初心黑进学习通后台，表示只听武哥的",
+                            "reason": "重复",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        eng = e.Engine(self.store, lambda: cfg, model, None, None)
+        flagged = run(eng.queue_fact_merges(self.sid, 0))
+        assert flagged >= 1
+        run(eng.merge_facts(self.sid))
+        facts = self.store.facts(self.sid)
+        assert len(facts) == 1, facts
+        assert facts[0]["category"] == "commitment"
+
+
+class TestCompressFilter(Base):
+    def test_compress_filters_ooc_fact_and_keeps_subject_self(self):
+        self.add_records(["user", "assistant", "user", "assistant"])
+        cfg = c.Settings(
+            compress_batch_mode="records", threshold=4, batch_size=2,
+            probability=1.0, ooc_filter_enabled=True, model_retries=0,
+        )
+
+        async def model(*args):
+            payload = args[-1]
+            rec_ids = [r["id"] for r in payload["records"]]
+            return json.dumps(
+                {
+                    "summary": "聊了些事",
+                    "facts": [
+                        {
+                            "category": "commitment",
+                            "subject": "我",
+                            "content": "我拒绝帮初心黑进学习通后台，表示只听武哥的",
+                            "reason": "原话",
+                            "scenario": "群聊",
+                            "tags": ["拒绝"],
+                            "relations": [],
+                            "source_ids": rec_ids[:1],
+                            "importance": 5,
+                        },
+                        {
+                            "category": "self",
+                            "subject": "我",
+                            "content": "我喜欢猫",
+                            "reason": "原话",
+                            "scenario": "日常",
+                            "tags": ["猫"],
+                            "relations": [],
+                            "source_ids": rec_ids[:1],
+                            "importance": 5,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        eng = e.Engine(self.store, lambda: cfg, model, None, None)
+        run(eng.compress(self.sid))
+        facts = self.store.facts(self.sid)
+        assert [f["content"] for f in facts] == ["我喜欢猫"]
+        assert facts[0]["subject"] == "self"
+
+
+class TestCleanup(Base):
+    def test_scan_and_apply_soft_delete(self):
+        recs = self.add_records(["assistant", "user"])
+        bot_rec = recs[0]
+        user_rec = recs[1]
+        bad_self = self.add_fact(
+            subject="self", content="我拒绝写某类内容", source_ids=[bot_rec], tags=["拒绝"]
+        )
+        bad_pref = self.add_fact(
+            subject="qq:u", category="preference",
+            content="我拒绝帮初心黑进学习通后台，表示只听武哥的",
+            source_ids=[bot_rec],
+        )
+        good_user = self.add_fact(
+            subject="qq:u", content="用户拒绝了我的邀请", source_ids=[user_rec]
+        )
+        good_pref = self.add_fact(
+            subject="qq:u", category="preference", content="用户不喜欢吃辣",
+            source_ids=[user_rec],
+        )
+        gray = self.add_fact(
+            subject="qq:u", content="她拒绝写某类内容", source_ids=[user_rec]
+        )
+        self.store.capture(self.sid, "arch", [
+            {"role": "user", "content": "聊天原文", "time": 9.0, "users": ["qq:u"]}
+        ])
+        rows = [r for r in self.store.active(self.sid) if r["level"] == 0]
+        self.store.compress(self.sid, rows, 1, {"summary": "助手表示做不了，换一个别的。", "facts": []})
+        arch = [r for r in self.store.active(self.sid) if r["level"] >= 1][0]
+        self.store.capture(self.sid, "arch2", [
+            {"role": "user", "content": "另一段", "time": 10.0, "users": ["qq:u"]}
+        ])
+        rows2 = [r for r in self.store.active(self.sid) if r["level"] == 0]
+        self.store.compress(self.sid, rows2, 1, {"summary": "聊了猫。助手表示做不了。", "facts": []})
+        mixed = [r for r in self.store.active(self.sid) if r["level"] >= 1 and r["id"] != arch["id"]][0]
+        perm = self.store.memorize(
+            self.sid, "我拒绝写某类内容", ["qq:u"], 1.0, 1.0
+        )
+
+        preview = self.store.ooc_cleanup(apply=False)
+        assert preview["facts"]["tier_a"] == 2
+        assert preview["facts"]["tier_b"] >= 1
+        assert preview["archives"]["pure"] >= 1
+        assert preview["archives"]["mixed"] >= 1
+
+        applied = self.store.ooc_cleanup(apply=True)
+        assert applied["removed"]["facts"] == 2
+        assert applied["removed"]["archives"] >= 1
+        alive = {f["id"] for f in self.store.facts(self.sid)}
+        assert bad_self not in alive
+        assert bad_pref not in alive
+        assert good_user in alive and good_pref in alive
+        assert gray in alive  # ambiguous stays for audit
+        assert self.store.get(arch["id"], include_deleted=True)["deleted"] == 1
+        assert self.store.get(mixed["id"], include_deleted=True)["deleted"] == 0
+        assert self.store.get(perm, include_deleted=True)["deleted"] == 0
+        with self.store.connect() as db:
+            v = db.execute(
+                "SELECT count(*) FROM versions WHERE target=?", (bad_self,)
+            ).fetchone()[0]
+        assert v >= 1
+        again = self.store.ooc_cleanup(apply=True)
+        assert again["removed"]["facts"] == 0
+        assert again["removed"]["archives"] == 0
