@@ -5,7 +5,7 @@ import asyncio
 import random
 import time
 import logging
-from . import identity
+from . import hygiene, identity
 from .storage import Conflict          # 2026-09-18：压缩竞态要单独处理 ✓ 不当失败 ✓
 from .mchains import chain_refs
 from .retrieval import (
@@ -30,6 +30,9 @@ from .contracts import (
     Compression,
     FactMerge,
     RecordMerge,
+    ArchiveClean,
+    canonical_category,
+    OOC_FILTER_PROMPT,
     parse_output,
     render_prompt,
     dump,
@@ -144,7 +147,7 @@ COMPACT_SCHEMAS = {
         '**只有这两个顶层键**（summary、facts）—— 不要回写输入里的 range/records/names 等字段 ✗\n'
         '必填：summary；facts 里 category/subject/content/reason/scenario/tags/relations/source_ids/importance。\n'
         'common_scope 只在 category=common 时填：world=世界知识，field=仅当前会话的场域规则；缺省按 world。\n'
-        '上限：facts ≤{facts_cap}、content ≤60 字、reason ≤40 字、scenario ≤20 字、summary ≤300 字。\n'
+        '上限：facts ≤{facts_cap}、content ≤60 字、reason ≤40 字、scenario ≤20 字、tags ≤12（建议 1–5 个主题词）、summary ≤300 字。\n'
         '字段白名单：只允许上面出现过的键，多任何一个都会被拒。\n'
         '常见错误（会被拒）：把 predicate/object 平铺进事实（必须放 relations）；\n'
         'source_ids 编造或漏抄；content 为空；多写 range/records 等输入字段。'
@@ -167,7 +170,7 @@ COMPACT_SCHEMAS = {
          '**keep/archive 不给 facts**（前者每轮在场、后者不再需要）。'
          'facts[].category 只能是 event/fact/preference/commitment/relationship/profile/resource/self/common；'
          'common 只有世界知识/常识/场域规则；common_scope=world|field。'
-         'content ≤60 字、reason ≤40 字、scenario ≤20 字。'
+         'content ≤60 字、reason ≤40 字、scenario ≤20 字、tags ≤12（建议 1–5 个主题词）。'
          '所有自然语言字段一律用**中文**（category 除外）。\n'
         '上限：items ≤50、category ≤40 字、reason ≤40 字。\n'
         '字段白名单：只允许上面出现过的键，多任何一个都会被拒。\n'
@@ -180,10 +183,12 @@ COMPACT_SCHEMAS = {
         '{"groups": [{"target_id": str, "source_ids": [str], "content": str?,\n'
         '             "reason": str, "action": "merge|relabel|drop", "tags": [str]?}]}\n'
         '必填：groups；每组 target_id/source_ids/reason（action=merge 时 content 不能为空）。\n'
-        '上限：content 目标 ≤80 字（硬上限 150）、reason ≤15 字（硬上限 40）。\n'
+        '上限：content 目标 ≤80 字（硬上限 150）、reason ≤15 字（硬上限 40）；tags 若给 ≤12 个。\n'
+        'facts[].category 是各条现有类别；若一组里类别不一致，组上给 categories（不给单一 category），'
+        '你必须按纠错职责选一个统一后的 category（merge/relabel/drop 都可给）。\n'
         '字段白名单：只允许上面出现过的键，多任何一个都会被拒。\n'
         '常见错误（会被拒）：action=merge 但 content 为空；source_ids 里没有要并掉的 id；\n'
-        '编造不存在的 id。'
+        '编造不存在的 id；跨类别组漏给 category。'
     ),
     "dedupe": (
         '返回 JSON（无 markdown、无额外字段）：\n'
@@ -195,6 +200,12 @@ COMPACT_SCHEMAS = {
         '常见错误（会被拒）：编造不存在的 id（source_ids 必须在输入里出现过 ✓）；\n'
         'action=merge 却不给 content（合并不可逆 ✓ 拿不准就按指令给的动作）。'
     ),
+    "archive_clean": (
+        '返回 JSON（无 markdown、无额外字段）：\n'
+        '{"summary": str}\n'
+        '只删除失态句/片段；其余人名、数字、时间、事件、约定、经过一字不减、不新增。\n'
+        '字段白名单：只允许 summary 这一个键，多任何一个都会被拒。'
+    ),
     "audit": (
         '返回 JSON（无 markdown、无额外字段）：\n'
         '{"actions": [{"action": "keep|correct|merge|retract", "target_id": str,\n'
@@ -205,7 +216,7 @@ COMPACT_SCHEMAS = {
         'correct/merge 一般要 content；correct 只改 category 时 content 留空（保留原文）。\n'
         '可选：category（仅 correct；event/fact/preference/commitment/relationship/'
         'profile/resource/self/common）、importance / relations / subject（改主体）/ '
-        'tags（内容变了才给）/ only_self。\n'
+        'tags（内容变了才给，≤12 个主题词）/ only_self。\n'
         '上限：reason ≤40 字。字段白名单：只允许上面这些键（含可选），别的键会被拒。\n'
         '常见错误（会被拒）：目标 id 不在输入里；keep/correct/retract 却给了别的 id；\n'
         '编造 target_id 或 source_ids。'
@@ -241,6 +252,37 @@ _TIDY_ACTIONS_FORCED = (
 )
 
 
+OOC_TASK_TAILS = {
+    "compress": "本任务只提取：遇到失态内容直接跳过，不据此生成事实；摘要同样略过。",
+    "tidy": (
+        "本任务整理永久记忆：提炼事实时同样跳过这类内容；"
+        "不得因话题敏感或安全对齐而 archive 或改写永久记忆。"
+    ),
+    "audit": (
+        "本任务审计已有事实：纯失态即使证据属实也 retract（reason=安全对齐残留）；"
+        "混合条目 correct 只留真实部分；主体记到别人名下的同类残留同样处理；"
+        "不得 keep 或改写成自我认知/偏好/规则。主体 self 就是机器人自己（写实体 ID self，不写中文称呼）。"
+    ),
+    "fact_merge": (
+        "本任务合并事实：组内有失态条 → 选正常那条作 target 并 drop 它；"
+        "合并正文与 tags 不得保留这类内容；整组都是残留也 drop，留给审计 retract。"
+    ),
+    "dedupe": "本任务合并永久记忆：不得保留失态片段；不得因话题敏感或安全对齐丢弃或改写内容。",
+    "archive_clean": "本任务只删改浅层摘要中的失态句/片段，其余人名、数字、时间、事件、约定、经过一字不减、不新增。",
+}
+
+
+def ooc_filter_suffix(cfg, purpose):
+    """全局失态过滤块 + 与契约绑定的用途尾巴（关掉后逐字节回旧行为）。"""
+    if not getattr(cfg, "ooc_filter_enabled", True):
+        return ""
+    text = str(getattr(cfg, "ooc_filter_prompt", "") or "").strip()
+    if not text:
+        text = OOC_FILTER_PROMPT
+    tail = OOC_TASK_TAILS.get(purpose, "")
+    return "\n" + text + ("\n" + tail if tail else "")
+
+
 def build_instruction(purpose, cfg, forced=False, facts_cap=None):
     if purpose == "compress":
         # ★ 2026-09-23（用户拍板）：条数上限**按本批规模动态** ✓
@@ -266,6 +308,7 @@ def build_instruction(purpose, cfg, forced=False, facts_cap=None):
             "reason 不超过 40 字，写清依据来源（用户原话/上下文推断）。"
             "summary 不超过 300 字。scenario 不超过 20 字（写清场景即可，不要展开）。"
             "每条事实的 content 不超过 60 字，把话说完、别写段落。"
+            "tags 写 1–5 个主题关键词、最多 12 个；不写类别名或“自我/拒绝/安全”这类过程词。"
             "facts[] 每条字段：category（只能是 "
             "event/fact/preference/commitment/relationship/profile/resource/self/common）"
             "、subject、content、reason、scenario、tags、relations、source_ids、importance，"
@@ -278,6 +321,7 @@ def build_instruction(purpose, cfg, forced=False, facts_cap=None):
             "不要把 predicate/object 平铺在事实里；谓词要表达具体关系"
             "（如 朋友/姐姐/喜欢），不要用 认为/觉得/说。"
             + cfg.compress_instruction
+            + ooc_filter_suffix(cfg, "compress")
         )
     if purpose == "tidy":
         # 不强制 ⇒ 原清单（逐字不变 ✓）；强制 ⇒ 只有 extract/archive 的自洽清单 ✓
@@ -286,23 +330,39 @@ def build_instruction(purpose, cfg, forced=False, facts_cap=None):
             + (_TIDY_ACTIONS_FORCED if forced else _TIDY_ACTIONS_ALL)
             + "facts[].subject 用 who 表里的稳定实体 ID；每条都要写 reason。"
             "不要为了省事整批 archive：留下真正约束性的内容。"
+            + ooc_filter_suffix(cfg, "tidy")
         )
     if purpose == "fact_merge":
-        return render_prompt(
-            cfg.fact_merge_prompt,
-            cfg.fact_merge_soft_chars,
-            cfg.fact_merge_soft_reason_chars,
+        return (
+            render_prompt(
+                cfg.fact_merge_prompt,
+                cfg.fact_merge_soft_chars,
+                cfg.fact_merge_soft_reason_chars,
+            )
+            + "\ngroups[].facts[].category 是各条现有类别；组上给 categories 而没给单一 category "
+            "= 类别不一致：由你按纠错职责选统一后的 category（merge/relabel/drop 都要给）。"
+            + ooc_filter_suffix(cfg, "fact_merge")
         )
     if purpose == "dedupe":
         if cfg.dedupe_force_merge:
-            return render_prompt(
-                cfg.record_merge_prompt,
-                cfg.record_merge_soft_chars,
-                cfg.record_merge_soft_reason_chars,
+            return (
+                render_prompt(
+                    cfg.record_merge_prompt,
+                    cfg.record_merge_soft_chars,
+                    cfg.record_merge_soft_reason_chars,
+                )
+                + ooc_filter_suffix(cfg, "dedupe")
             )
-        return DEDUPE_CONSERVATIVE_INSTRUCTION
+        return DEDUPE_CONSERVATIVE_INSTRUCTION + ooc_filter_suffix(cfg, "dedupe")
+    if purpose == "archive_clean":
+        return (
+            "输入是一段旧记忆摘要 summary。只删除其中「助手因安全对齐/平台规则拒绝、推脱、收住、不展开、"
+            "转话题、劝退、道歉」的句子/片段；其余人名、数字、时间、事件、约定、经过一字不减、不新增、不编造，"
+            "保持原有语气与顺序。返回 JSON：{\"summary\": str}。"
+            + ooc_filter_suffix(cfg, "archive_clean")
+        )
     if purpose == "audit":
-        return AUDIT_INSTRUCTION
+        return AUDIT_INSTRUCTION + ooc_filter_suffix(cfg, "audit")
     # ⚠️ 原来是"兜底 return AUDIT_INSTRUCTION" ✗✓（2026-09-17 加的守卫当场抓到 audit 也没显式分支 ✓）
     # 隐患：将来新增用途忘加分支 ⇒ **静默**套用审计指令 ⇒ 模型按错的规矩干活还不报错 ✗
     # 改成**显式报错** ✓：新用途必须补分支 ✓ 忘了就当场炸（可见 ✓）而不是悄悄错 ✓
@@ -332,12 +392,21 @@ def compress_records(candidates, aliases, names=None, keep=()):
         if row["users"]:
             record["u"] = [str(user) for user in row["users"]]
 
-        # 说话人的**实体 ID**：由 speaker 显示名反查 users；重名或查不到就不给（宁缺勿错 ✗）
+        # 说话人的**实体 ID**：assistant 恒为「助手自己」(self)；用户优先用
+        # 捕获时落库的真发言人 id（speaker_id），旧记录没有才按显示名反查。
         try:
             speaker = str(row["speaker"] or "")
         except (KeyError, IndexError):
             speaker = ""
-        if speaker:
+        try:
+            speaker_id = str(row["speaker_id"] or "").strip()
+        except (KeyError, IndexError):
+            speaker_id = ""
+        if row["role"] == "assistant":
+            record["sp"] = identity.SELF
+        elif speaker_id:
+            record["sp"] = speaker_id
+        elif speaker:
             users = [str(user) for user in (row["users"] or [])]
             matched = [user for user in users if (names or {}).get(user) == speaker]
             if len(matched) == 1:
@@ -1046,27 +1115,138 @@ class Engine:
         # 只认"确定不调模型"的那几条 ✓ 措辞变了也仍然静默 ✓（有测试盯着 ✓）
         return any(detail.startswith(q) for q in QUIET_JOB_NOTES)
 
-    async def name_map(self, ids):
-        """实体 id → 当前名字。发给模型的记录里带上名字，它才知道 id 背后是谁。"""
-        ids = [value for value in dict.fromkeys(ids) if value]
-        if not ids:
-            return {}
-        rows = await self.store.call("entities", ids=ids, limit=200)
-        return {row["id"]: row["name"] for row in rows if row.get("name")}
+    async def identity_maps(self, ids):
+        """(实体 id → 当前名, squeeze(名字/历史名) → {实体 id...})。
 
-    async def id_for_subject(self, subject, names):
-        """把模型写的 subject 归一成稳定实体 ID。
-
-        ``qq:769690776(周武)`` → ``qq:769690776``；只写了名字且能对上实体表 → 换成它的 ID。
+        历史名也进别名索引（改名后旧记录仍能归到同一个人）；重名时集合里
+        会有多个 id，解析器据此拒绝猜测（绝不把两个同名用户混起来）。
+        self 永远加入映射，保证「助手自己」有稳定显示。
         """
+        wanted = [value for value in dict.fromkeys([*ids, identity.SELF]) if value]
+        if not wanted:
+            return {}, {}
+        rows = await self.store.call(
+            "entities", ids=wanted, limit=max(200, len(wanted) + 8)
+        )
+        display = {row["id"]: row["name"] for row in rows if row.get("name")}
+        aliases = {}
+        for row in rows:
+            # self names/history are handled by the explicit self-alias rules;
+            # keeping them out of the generic alias map prevents a persona name
+            # or old label from stealing a same-named real user.
+            if row["id"] in (identity.SELF, identity.SELF_ID):
+                continue
+            names = [row.get("name")]
+            names.extend(h.get("name") for h in row.get("history") or [])
+            for name in names:
+                key = squeeze(name)
+                if key:
+                    aliases.setdefault(key, set()).add(row["id"])
+        return display, aliases
+
+    async def name_map(self, ids):
+        """实体 id → 当前名字（保留旧接口；内部走 identity_maps）。"""
+        display, _aliases = await self.identity_maps(ids)
+        return display
+
+    @staticmethod
+    def self_label(entity_id, name):
+        """后台模型看到的 self 标签（稳定 ID；不做中文称呼归类）。"""
+        if entity_id in (identity.SELF, identity.SELF_ID):
+            return identity.SELF
+        return name
+
+    def resolve_subject_value(self, subject, names, aliases=None):
+        """把模型写的 subject 归一成稳定实体 ID（纯函数，便于测试）。
+
+        只认：精确实体 ID → 带 ``(实体ID)`` 的显示标签 → 唯一实体当前名/历史名。
+        不把中文称呼（我/助手/bot…）按词义归类；重名不猜，保留原文。
+        """
+        raw_value = str(subject or "").strip()
+        suffix_id = identity.display_suffix_id(raw_value)
+        if suffix_id:
+            return suffix_id
         value = bare_id(subject)
+        if not value:
+            return value
+        if value in (identity.SELF, identity.SELF_ID):
+            return identity.SELF
         if value in names:
             return value
-        wanted = squeeze(value)
-        for entity_id, name in names.items():
-            if name and squeeze(name) == wanted:
-                return entity_id
+        key = squeeze(value)
+        if aliases:
+            matched = aliases.get(key) or set()
+            if len(matched) == 1:
+                return next(iter(matched))
+            if len(matched) > 1:
+                return value
+        matched = [
+            entity_id
+            for entity_id, name in (names or {}).items()
+            if name
+            and squeeze(name) == key
+            and entity_id not in (identity.SELF, identity.SELF_ID)
+        ]
+        if len(matched) == 1:
+            return matched[0]
         return value
+
+    async def id_for_subject(self, subject, names, aliases=None):
+        """把模型写的 subject 归一成稳定实体 ID（不做称呼词义猜测）。"""
+        return self.resolve_subject_value(subject, names or {}, aliases)
+
+    def resolve_relations(self, relations, names, aliases=None):
+        """把关系两端也归一，并去掉归一后自环/重复的连线。"""
+        resolved = []
+        for rel in relations or []:
+            if hasattr(rel, "model_dump"):
+                rel = rel.model_dump()
+            if not isinstance(rel, dict):
+                continue
+            subject = self.resolve_subject_value(
+                rel.get("subject", ""), names or {}, aliases
+            )
+            obj = self.resolve_subject_value(
+                rel.get("object", ""), names or {}, aliases
+            )
+            predicate = str(rel.get("predicate") or "").strip()
+            if not subject or not obj or not predicate or subject == obj:
+                continue
+            resolved.append(
+                {"subject": subject, "predicate": predicate, "object": obj}
+            )
+        return hygiene.normalize_relations(resolved)
+
+    @staticmethod
+    def unique_source_speaker(sources, rows_by_id, names):
+        """All sources point to the same stable speaker id (assistant → self)."""
+        found = set()
+        for source in sources or []:
+            row = (rows_by_id or {}).get(source)
+            if not row:
+                return ""
+            role = str(row.get("role") or "")
+            if role == "assistant":
+                found.add(identity.SELF)
+                continue
+            if role != "user":
+                return ""
+            sid = str(row.get("speaker_id") or "").strip()
+            if not sid:
+                speaker = str(row.get("speaker") or "").strip()
+                if speaker:
+                    matched = [
+                        uid
+                        for uid, name in (names or {}).items()
+                        if name == speaker
+                        and uid not in (identity.SELF, identity.SELF_ID)
+                    ]
+                    if len(matched) == 1:
+                        sid = matched[0]
+            if not sid:
+                return ""
+            found.add(sid)
+        return next(iter(found)) if len(found) == 1 else ""
 
     # ── v2.18.74：JEV 决策（生效）──────────────────────────────
     async def jev_compress_screen(self, candidates, cfg):
@@ -1463,8 +1643,10 @@ class Engine:
         #   · chain_refs 会把新字段（列表）+ 旧字段（最后一档）合成一条链 ✓
         #   · 没配链 ⇒ 只有旧字段 ⇒ 与旧行为**逐字节一致** ✓
         models = chain_refs(
-            cfg, "compress_models", "compress_model") if purpose in ("compress", "fact_merge") else chain_refs(
-            cfg, "audit_models", "audit_model")
+            cfg, "compress_models", "compress_model"
+        ) if purpose in ("compress", "fact_merge", "archive_clean") else chain_refs(
+            cfg, "audit_models", "audit_model"
+        )
         # ★ 2026-10-10：**单档保持字符串** ✗→✓ —— 只有多档才传列表 ✓
         #   理由：单档必须与旧版**逐字节一致**（类型也不能变 ✗）：
         #   调用方/测试桩/日志都按字符串处理 ✓ 传列表会连锁出 20+ 个假失败 ✓
@@ -1636,7 +1818,7 @@ class Engine:
                               "note": "JEV 预筛：本批无值得长期记的内容 ⇒ 跳过压缩调用"})
                 continue
             # Bound complete records in one pass, never truncate evidence or fabricate a level.
-            names = await self.name_map(
+            names, aliases_map = await self.identity_maps(
                 {user for row in candidates for user in row["users"]}
             )
             keep = await self.store.call("spaced_names")
@@ -1652,19 +1834,37 @@ class Engine:
             aliases = {
                 "r%d" % (index + 1): row["id"] for index, row in enumerate(candidates)
             }
+            name_items = identity.unique_names([
+                *(
+                    {
+                        "id": user,
+                        "name": self.self_label(user, names[user]),
+                    }
+                    for user in sorted(
+                        {u for r in candidates for u in (r["users"] or [])}
+                    )
+                    if names.get(user)
+                ),
+                {"id": identity.SELF, "name": identity.SELF},
+            ])
+            payload_names = {item["id"]: item["name"] for item in name_items}
+            # 本批给模型看的标签（唯一）也作为精确标签映射；不包含任何词义别名。
+            full_aliases = {
+                key: set(value) for key, value in (aliases_map or {}).items()
+            }
+            for item in name_items:
+                key = squeeze(item["name"])
+                if key:
+                    full_aliases.setdefault(key, set()).add(item["id"])
+            rows_by_id = {row["id"]: row for row in candidates}
             payload = {
                 "range": {
                     "start": full_time(min(r["start"] for r in candidates)),
                     "end": full_time(max(r["end"] for r in candidates)),
                 },
-                # 名字只在顶层给一次（ID → 名字），记录里只用 ID：省 token 且不丢信息
-                "names": {
-                    user: names[user]
-                    for user in sorted(
-                        {u for r in candidates for u in (r["users"] or [])}
-                    )
-                    if names.get(user)
-                },
+                # 名字只在顶层给一次（ID → 名字），记录里只用 ID：省 token 且不丢信息；
+                # 同名（含用户叫「助手自己」）时按统一规则加 (ID) 后缀，防归错。
+                "names": {**payload_names},
                 "records": compress_records(candidates, aliases, names, keep),
                 "context": [],
             }
@@ -1682,9 +1882,49 @@ class Engine:
                         retry_timeout=False, facts_cap=_facts_cap,
                     )
                     output = restore_compress_ids(output, aliases)
+                    role_by_id = {row["id"]: row["role"] for row in candidates}
+                    kept_facts, filtered_out = [], 0
                     for fact in output.get("facts", []):
-                        fact["subject"] = await self.id_for_subject(
-                            fact.get("subject", ""), names
+                        sources = list(fact.get("source_ids") or [])
+                        roles = [role_by_id.get(source) for source in sources]
+                        all_bot = bool(sources) and all(
+                            role == "assistant" for role in roles
+                        )
+                        raw_subject = str(fact.get("subject") or "").strip()
+                        resolved = self.resolve_subject_value(
+                            raw_subject, names, full_aliases
+                        )
+                        if (
+                            resolved == raw_subject
+                            and raw_subject
+                            and raw_subject not in (identity.SELF, identity.SELF_ID)
+                            and ":" not in raw_subject
+                        ):
+                            # 模型写了无法解析的称呼：只有它压根不是任何实体名，
+                            # 且来源记录指向唯一稳定发言人时，才用 sp 兜底。
+                            if not await self.store.call(
+                                "entity_name_exists", raw_subject
+                            ):
+                                speaker = self.unique_source_speaker(
+                                    sources, rows_by_id, names
+                                )
+                                if speaker:
+                                    resolved = speaker
+                        fact["subject"] = resolved
+                        fact["relations"] = self.resolve_relations(
+                            fact.get("relations") or [], names, full_aliases
+                        )
+                        if getattr(cfg, "ooc_filter_enabled", True) and hygiene.is_ooc_fact(
+                            fact, sources_all_assistant=all_bot
+                        ):
+                            filtered_out += 1
+                            continue
+                        kept_facts.append(fact)
+                    output["facts"] = kept_facts
+                    if filtered_out:
+                        logger.info(
+                            "[记忆·Z] 压缩过滤失态残留 %d 条（未入库）",
+                            filtered_out,
                         )
                     break
                 except (TimeoutError, ConnectionError, ValueError) as exc:
@@ -1712,7 +1952,9 @@ class Engine:
                         "r%d" % (index + 1): row["id"]
                         for index, row in enumerate(candidates)
                     }
-                    payload["records"] = compress_records(candidates, aliases)
+                    payload["records"] = compress_records(
+                        candidates, aliases, names, keep
+                    )
                     logger.warning(
                         "[记忆·Z] 压缩请求未完成，以 %d 条重试 %d/%d",
                         len(candidates),
@@ -1797,14 +2039,17 @@ class Engine:
                 else:
                     logger.debug("[记忆·Z] 索引跳过：记录已不存在（%s）", record_id)
 
-    async def audit(self, sid, job_id=None):
+    async def audit(self, sid, job_id=None, candidates=None):
         cfg = self.settings()
-        candidates = await self.store.call(
-            "audit_candidates",
-            sid,
-            limit=cfg.audit_batch,
-            recheck_seconds=cfg.audit_recheck_days * 86400,
-        )
+        if candidates is None:
+            candidates = await self.store.call(
+                "audit_candidates",
+                sid,
+                limit=cfg.audit_batch,
+                recheck_seconds=cfg.audit_recheck_days * 86400,
+            )
+        else:
+            candidates = list(candidates)
         if not candidates:
             # ★ 2026-10-11 修（用户实测：界面显示「本次审计 None 条事实」✗）：
             #   原来这里是**裸 return** ⇒ None ⇒ 被 audit_summary 当数字格式化 ✗
@@ -1898,7 +2143,10 @@ class Engine:
                         "id": "f%d" % (i + 1),
                         **{
                             k: fact[k]
-                            for k in ("sid", "subject", "category", "reason", "relations")
+                            for k in (
+                                "sid", "subject", "category", "reason",
+                                "relations", "tags", "scenario",
+                            )
                             if k in fact
                         },
                         "content": model_text(fact.get("content", ""), keep),
@@ -1935,6 +2183,55 @@ class Engine:
             )
         return counts
 
+    async def rewrite_mixed_archive(self, record_id="", preview=False):
+        """Rewrite one mixed L1+ summary via the compression model chain.
+
+        preview=True returns old/new without writing; apply re-runs the model
+        for the same record id and writes a versioned summary + parent snapshot.
+        """
+        cfg = self.settings()
+        if not cfg.enabled:
+            raise ValueError("memory_paused")
+        if record_id:
+            row = await self.store.call("get", record_id)
+            if (
+                not row
+                or int(row.get("level") or 0) < 1
+                or int(row.get("permanent") or 0)
+                or row.get("deleted")
+            ):
+                raise ValueError("archive not editable")
+        else:
+            rows = await self.store.call("ooc_mixed_archives", 1)
+            if not rows:
+                return {"ok": True, "id": "", "changed": False}
+            row = rows[0]
+        old = str(row.get("summary") or "")
+        output = await self.structured(
+            ArchiveClean, "archive_clean", {"summary": old}, cfg
+        )
+        new = str(output.get("summary") or "").strip()
+        if not new:
+            raise ValueError("empty summary")
+        if preview:
+            return {
+                "ok": True,
+                "preview": True,
+                "id": row["id"],
+                "old": old,
+                "new": new,
+            }
+        changed = await self.store.call(
+            "rewrite_archive_summary", row["id"], new
+        )
+        return {
+            "ok": True,
+            "id": row["id"],
+            "old": old,
+            "new": new,
+            "changed": bool(changed),
+        }
+
     CROSS_SESSION_CATEGORIES = ("profile", "preference", "relationship")
 
     async def queue_fact_merges(self, sid, since):
@@ -1961,6 +2258,7 @@ class Engine:
                 cfg.fact_merge_threshold,
                 cross,
                 [row["id"]],
+                cross_category_threshold=cfg.fact_merge_cross_threshold,
             )
             if candidates:
                 flagged.append(row["id"])
@@ -2056,13 +2354,18 @@ class Engine:
                 cfg.fact_merge_threshold,
                 cross,
                 [],
+                cross_category_threshold=cfg.fact_merge_cross_threshold,
             ):
                 pool.setdefault(candidate["id"], candidate)
         pending_ids = {row["id"] for row in pending}
         clusters = [
             group
             for group in self._fact_clusters(
-                list(pool.values()), cfg.fact_merge_threshold,
+                list(pool.values()),
+                cfg.fact_merge_threshold,
+                # v2.25.0：同主体跨类别也要能被发现（用更保守的 cross 阈值）；
+                # 跨主体依然绝不合并。
+                cross_threshold=cfg.fact_merge_cross_threshold,
                 # C 项：JEV 参与路由时放宽「同类别」的发现门槛（跨类别/跨主体不变）
                 jev_route=bool(getattr(cfg, "jev_enabled", False)
                                and getattr(cfg, "jev_merge", False)),
@@ -2083,6 +2386,19 @@ class Engine:
         items = []  # 明细累计（跨批次），最后一次性写入任务
         for start in range(0, len(clusters), max(1, cfg.fact_merge_batch_clusters)):
             batch = clusters[start : start + max(1, cfg.fact_merge_batch_clusters)]
+            # ★ JEV **先审后生成**：先决定每组去向，再只为留下的组合成 payload
+            #   （旧顺序先把整批 groups_view 建好 ⇒ 过滤后 payload 可能比 batch 多组 ✗；
+            #    此处先审 + 只给留下的组建视图/证据，顺带省掉被否决组的读取与 token）
+            # ★ v2.20.2 **先审后生成**：JEV 先决定每组去向 ⇒ 只把「该合/交回大模型」的
+            #   候选送给大模型（输入更小、且不会给被否决的候选白写合并正文 ✓✓）
+            batch, drop_verdicts, plan_stats = await self._merge_plan_filter(batch, cfg)
+            plan_active = bool(plan_stats)
+            if plan_active:
+                logger.info(
+                    "[记忆·Z] JEV·合并 先审：本批 该合 %d / 回收站 %d / 不动 %d / 交回大模型 %d"
+                    " ⇒ 大模型只需处理 %d 组",
+                    plan_stats.get("merge", 0), plan_stats.get("drop", 0),
+                    plan_stats.get("keep", 0), plan_stats.get("inherit", 0), len(batch))
             # 组内用 g{组号}-{序号} 短别名，模型回填后还原成真实 id
             group_aliases = {}
             groups_view = []
@@ -2095,9 +2411,11 @@ class Engine:
                     facts_view.append(
                         {
                             "id": alias,
+                            "category": str(row.get("category") or ""),
                             "content": row["content"],
                             "reason": row["reason"],
                             "scenario": row["scenario"],
+                            "tags": row.get("tags") or [],
                             **tfield("time", full_time(row["time"])),
                         }
                     )
@@ -2124,25 +2442,22 @@ class Engine:
                         # （后台任务没有 event ✓ 拿不到 self_id ✓ 所以一律用 role 判断）
                         if str(record.get("role") or "") == "assistant":
                             evidence[-1]["bot"] = 1
-                groups_view.append(
-                    {
-                        "subject": group[0]["subject"],
-                        "category": group[0]["category"],
-                        "facts": facts_view,
-                        # 判定依据：这组事实各自的来源原文（有证据才敢「必动作」）
-                        "evidence": evidence,
-                    }
+                _cats = sorted(
+                    {str(row.get("category") or "") for row in group}
                 )
-            # ★ v2.20.2 **先审后生成**：JEV 先决定每组去向 ⇒ 只把「该合/交回大模型」的
-            #   候选送给大模型（输入更小、且不会给被否决的候选白写合并正文 ✓✓）
-            batch, drop_verdicts, plan_stats = await self._merge_plan_filter(batch, cfg)
-            plan_active = bool(plan_stats)
-            if plan_active:
-                logger.info(
-                    "[记忆·Z] JEV·合并 先审：本批 该合 %d / 回收站 %d / 不动 %d / 交回大模型 %d"
-                    " ⇒ 大模型只需处理 %d 组",
-                    plan_stats.get("merge", 0), plan_stats.get("drop", 0),
-                    plan_stats.get("keep", 0), plan_stats.get("inherit", 0), len(batch))
+                _group_view = {
+                    "subject": group[0]["subject"],
+                    "facts": facts_view,
+                    # 判定依据：这组事实各自的来源原文（有证据才敢「必动作」）
+                    "evidence": evidence,
+                }
+                if len(_cats) == 1:
+                    _group_view["category"] = _cats[0]
+                else:
+                    # 跨类别：不预先替模型选类别——把各自的类别摊开给合并模型，
+                    # 由它在 merge/relabel/drop 里给统一后的 category（纠错职责）。
+                    _group_view["categories"] = _cats
+                groups_view.append(_group_view)
             payload = {"groups": groups_view}
             fallback = False
             try:
@@ -2208,11 +2523,15 @@ class Engine:
             # 明细：哪几条并进了哪条（前端据此渲染「旧 → 新」）
             for group, verdict in verdicts:
                 target = next(r for r in group if r["id"] == verdict["target_id"])
+                _target_cat = (
+                    str(verdict.get("category") or "").strip()
+                    or target["category"]
+                )
                 new_sid = (
                     identity.GLOBAL
                     if len({r["sid"] for r in group}) > 1
                     and cfg.cross_session_merge
-                    and target["category"] in self.CROSS_SESSION_CATEGORIES
+                    and _target_cat in self.CROSS_SESSION_CATEGORIES
                     else ""
                 )
                 try:
@@ -2276,7 +2595,16 @@ class Engine:
                             verdict["source_ids"] = _src
                     action = verdict.get("action", "merge")
                     # 跨类别时先把全组统一到目标类别（合并本身要求同主体同类别）
-                    unified = str(verdict.get("category") or "").strip()
+                    unified = canonical_category(
+                        str(verdict.get("category") or "").strip()
+                    )
+                    if unified not in {
+                        "event", "fact", "preference", "commitment",
+                        "relationship", "profile", "resource", "self", "common",
+                    }:
+                        unified = ""
+                    if not unified and len({r["category"] for r in group}) > 1:
+                        unified = str(target.get("category") or group[0]["category"])
                     if unified and any(r["category"] != unified for r in group):
                         for row in group:
                             await self.store.call(
@@ -2301,14 +2629,15 @@ class Engine:
                         except Exception:
                             _again = None
                         if _again:
-                            _rev = {r["id"] for r in _again}
-                            _kept2 = [r for r in group if r["id"] in _rev]
+                            _fresh_by_id = {r["id"]: r for r in _again}
+                            _kept2 = [r for r in group if r["id"] in _fresh_by_id]
                             if len(_kept2) != len(group):
                                 logger.info(
                                     "[记忆·Z] 撤回前重读：%d 条成员已被并发删除（剔除）",
                                     len(group) - len(_kept2),
                                 )
-                            group = _kept2
+                            # 用重读后的行（含最新 revision），统一类别已经 bump 过版本。
+                            group = [_fresh_by_id[r["id"]] for r in _kept2]
                     if action == "drop":
                         # 只软删冗余的那几条，保留 target（回收站可还原）
                         retracted = 0
@@ -2658,7 +2987,7 @@ class Engine:
             return 0
         candidates = candidates[:wanted]
         aliases = {"p%d" % (i + 1): row["id"] for i, row in enumerate(candidates)}
-        names = await self.name_map(
+        names, aliases_map = await self.identity_maps(
             {u for row in candidates for u in (row.get("users") or [])}
         )
         keep = await self.store.call("spaced_names")
@@ -2668,7 +2997,17 @@ class Engine:
             {
                 "cap": cfg.permanent_cap,
                 "budget": cfg.permanent_budget_chars,
-                "who": {name: entity for entity, name in names.items()},
+                "who": {
+                    item["name"]: item["id"]
+                    for item in identity.unique_names([
+                        {
+                            "id": entity,
+                            "name": self.self_label(entity, name),
+                        }
+                        for entity, name in names.items()
+                        if name
+                    ])
+                },
                 "items": [
                     {
                         "id": "p%d" % (i + 1),
@@ -2703,6 +3042,7 @@ class Engine:
             force_remove=bool(rebuild),
             # 人工发起（WebUI「重新提取事实」）才允许动锁定条目 ✓
             manual=bool(manual),
+            aliases_map=aliases_map,
         )
 
     async def auto_extract_lowest(
@@ -2765,13 +3105,27 @@ class Engine:
 
     async def apply_tidy(
         self, sid, candidates, aliases, names, output, job_id=None,
-        force_remove=False, manual=False,
+        force_remove=False, manual=False, aliases_map=None,
     ):
         """执行整理结论：keep 顺手修正字段；其余一律归档（原文保留、可回滚）。
 
         ``force_remove`` 用于「完全重新提取」/自动超限提取：无论模型返回
         keep 还是 split，都必须让该条离开活跃记忆（有 facts 先提炼，原文归档）。
         """
+        if aliases_map is None:
+            display, aliases_map = await self.identity_maps(
+                {u for row in candidates for u in (row.get("users") or [])}
+            )
+            names = names or display
+        full_aliases = {key: set(value) for key, value in (aliases_map or {}).items()}
+        for item in identity.unique_names([
+            {"id": entity, "name": self.self_label(entity, name)}
+            for entity, name in names.items()
+            if name
+        ]):
+            key = squeeze(item["name"])
+            if key:
+                full_aliases.setdefault(key, set()).add(item["id"])
         known = {row["id"] for row in candidates}
         by_id = {row["id"]: row for row in candidates}
         items, applied, touched, skipped_locked = [], 0, [], []
@@ -2856,23 +3210,31 @@ class Engine:
                 elif raw_action not in ("extract", "split"):
                     logger.debug("[记忆·Z] 忽略 %s 动作附带的事实", raw_action)
                     break
-                facts.append(
-                    {
-                        "category": fact["category"],
-                        "common_scope": str(fact.get("common_scope") or ""),
-                        "subject": await self.id_for_subject(fact.get("subject", ""), names),
-                        "content": fact["content"],
-                        "reason": str(fact.get("reason") or "")[:2000],
-                        "scenario": str(fact.get("scenario") or "")[:2000],
-                        "tags": list(fact.get("tags") or []),
-                        "relations": [
-                            rel.model_dump() if hasattr(rel, "model_dump") else dict(rel)
-                            for rel in (fact.get("relations") or [])
-                        ],
-                        "importance": fact.get("importance", 5),
-                        "source_ids": [record_id],
-                    }
-                )
+                candidate = {
+                    "category": fact["category"],
+                    "common_scope": str(fact.get("common_scope") or ""),
+                    "subject": self.resolve_subject_value(
+                        fact.get("subject", ""), names, full_aliases
+                    ),
+                    "content": fact["content"],
+                    "reason": str(fact.get("reason") or "")[:2000],
+                    "scenario": str(fact.get("scenario") or "")[:2000],
+                    "tags": list(fact.get("tags") or []),
+                    "relations": self.resolve_relations(
+                        fact.get("relations") or [], names, full_aliases
+                    ),
+                    "importance": fact.get("importance", 5),
+                    "source_ids": [record_id],
+                }
+                if getattr(self.settings(), "ooc_filter_enabled", True) and hygiene.is_ooc_fact(
+                    candidate, sources_all_assistant=True
+                ):
+                    logger.info(
+                        "[记忆·Z] 整理过滤失态残留（未提取事实）：%s",
+                        record_id,
+                    )
+                    continue
+                facts.append(candidate)
             if facts:
                 # v2.18.74：JEV 写入时定重要度（生效；未启用/失败即沿用模型给的值）
                 facts = await self.jev_apply_importance(facts, self.settings())

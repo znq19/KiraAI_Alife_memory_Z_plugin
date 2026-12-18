@@ -475,6 +475,18 @@ L0（原始消息层）只增不减（软删 + 冷层，从不真删 ✓），�
 - 成本杠杆 ✓：`compress_model`（可指便宜模型）+ 限流 + 幂等键（轮末记录 id ✓）
 - **明确不做** ✗：命中就调模型 ✗；让启发式**直接写永久记忆** ✗（会绕过审计/合并/去重 ✓）
 
+### v2.25.0 —— 安全对齐失态过滤 + self 身份统一 + 标签限量 + 失态清理
+
+- **安全对齐失态过滤（全后台链路）**：新增独立可编辑提示词 `ooc_filter_prompt` + 总开关 `ooc_filter_enabled`（默认开），引擎在 compress / tidy / audit / fact_merge / dedupe 的指令末尾追加统一过滤块与各自用途尾巴（压缩/整理不写、审计 retract/correct、合并 drop）；另有「本段与其它规则冲突时以本段为准」压过审计旧 keep 规则。JEV 压缩预筛/重要度也识别拒绝/推脱。**不修改**用户原有压缩/合并提示词，存量自定义提示词自动生效；清空字段回退默认，关闭只用开关。
+- **写入兜底**：压缩/整理产出的事实入库前过窄口径本地判定（主体 self / 全部来源 assistant，或内容明确点名助手拒绝；其余含「我拒绝」的非 self 用户事实不误删）；不确定一律不删，交审计自愈/灰区复核。摘要与事实都不再写失态内容。
+- **self 身份统一**：规范主体 id=`self`；`entities` 注册 `self`（UI 显示「我」，主 LLM 召回/画像/工具显示保留标签「你（自己）」；压缩/审计/合并等后台模型仍用稳定 ID `self`）；压缩 payload 带 `names.self`，assistant 记录 `sp=self`，用户记录优先用真 `speaker_id`；resolve 支持 self 别名 + 实体当前名/历史名唯一匹配（重名不猜、绝不合并同名用户）；关系端点一并归一。修复压缩重试丢 `names/keep` 的旧 bug。
+- **存量一次性迁移**：启动时幂等规范旧事实主体与关系端点、标签/关系去重限量。**不使用中文称呼别名猜归属**：只用精确 ID / 唯一实体名（当前名+历史名）/ `名字(实体ID)` 后缀；无法解析的旧脏主体仅当它不是任何真实实体名且来源全 assistant（→ self）或全 user 且唯一 `speaker_id`（→ 该用户）时才迁移，其余原样保留；变更写版本快照、重算 fingerprint，受影响会话触发重复扫描。
+- **写时合并跨类别接线**：`queue_fact_merges` / `merge_facts` 按 `fact_merge_cross_threshold` 发现同主体跨类别重复；合并 payload 给每条事实带 `category`、组内类别不一致时给 `categories`（不给单一 category）并明确要求模型选统一后的 `category`，由合并模型按纠错职责选 merge/relabel/drop 的类别后再统一落库；跨主体绝不合并；修复统一类别后撤回用旧 revision 的问题。
+- **LLM 显示层同名消歧**：主 LLM 可见的 names 表/相关人物/GetProfile/名字工具/画像/tidy who 都走统一 `identity.llm_names`——self 用保留标签「你（自己）」，非 self 若冒用该标签或同名字段撞名则自动显示成 `名字(实体ID)`；与保留标签/主名冲突的别名从 LLM 显示层过滤（DB/UI 原样）；解析器/审计支持 `名字(实体ID)` 写法。tidy `who` 不再被重名 dict key 覆盖。**通用中文称呼（我/我自己/自己/本人/助手/助手自己/机器人自身/bot/机器人/AI/assistant）不再做归属兜底**；压缩模型未知 subject 仅在非任何真实实体名时用来源记录稳定 `speaker_id`/role 兜底。
+- **标签/关系限量**：新增 `hygiene.normalize_tags`（≤12 个、≤40 字、保序去重）与 `normalize_relations`（≤20）；`_add_fact` / `merge_facts` / `audit` / `edit` / 迁移全部走它；`AuditAction.tags` / `FactMergeGroup.tags` 契约收紧为 `list[Short]`+12；审计与合并 payload 带现有 tags（不再盲改）。实测 14 标签导致 WebUI 编辑 422 的坑关闭。
+- **失态存量清理**：维护面板新增「扫描失态记忆 / 清理失态记忆 / 审计模型复核灰区 / 重写混合摘要」；零模型扫描事实（确定性 tier A / 灰区 tier B 预览；不看 category，覆盖误记到其他用户/偏好）+ L1+ 摘要（纯失态软删 / 混合预览）；清理只软删进回收站并写版本快照，可还原；灰区可按 20 条/批复用审计模型复核（keep/correct/merge/retract 走原契约与版本，24h 内不重复复核）；混合摘要可先预览再让压缩模型只删失态句重写（版本可恢复、同步父存档 content 快照）；永久记忆不扫描不处理。tidy/dedupe 提示词另加「不得因话题敏感/安全对齐归档或改写永久记忆」。
+- 新增 `hygiene.py` 与 `tests/test_hygiene_225.py`（31 项）；同步 schema/help/前端标签与维护按钮；版本 2.25.0。
+
 ### v2.24.0 —— 永久记忆锁定（防止自动整理误移出） ✓
 
 - **为什么加**：后台整理（tidy）与"超限自动提取"会调用模型判断保留度；模型误判、或安全对齐口径不同时，用户精心编辑过的永久记忆可能被移出活跃，且**没有任何提示**。

@@ -211,3 +211,18 @@ async def test_injection_survives_empty_query_and_session_scope(tmp_path):
         assert any(p.name == "alife_memory" for p in req.user_prompt)
     finally:
         await plugin.terminate()
+
+@pytest.mark.asyncio
+async def test_self_fact_injected_as_assistant_self(tmp_path):
+    """注入块里 self 主体显示为保留标签「你（自己）」（UI 仍显示「我」）。"""
+    plugin = build_plugin(tmp_path)
+    await plugin.initialize()
+    try:
+        event = make_event("机器人喜欢猫")
+        add_fact(plugin, event.sid, "self", "self", "机器人喜欢猫")
+        block = await inject(plugin, event, "机器人喜欢猫")
+        assert "你（自己）" in block
+        assert "助手自己" not in block
+        assert "机器人喜欢猫" in block
+    finally:
+        await plugin.terminate()

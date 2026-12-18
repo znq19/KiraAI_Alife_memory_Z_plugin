@@ -55,6 +55,34 @@ def canonical_category(value):
     return value
 
 
+def normalize_contract_tags(value, limit=12, max_len=40):
+    """Tolerantly trim model tag slips before strict validation.
+
+    Keeps the prompt instruction (≤12 short tags) as the primary lever, but a
+    13th/duplicate/overlong/blank tag never fails an entire job.  Non-list
+    input is returned unchanged so pydantic still reports a real type error.
+    """
+    if value is None or not isinstance(value, (list, tuple)):
+        return value
+    out, seen = [], set()
+    for raw in value:
+        if not isinstance(raw, str):
+            return value
+        text = " ".join(raw.split()).strip()
+        if not text:
+            continue
+        if max_len and len(text) > max_len:
+            text = text[:max_len].rstrip()
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+        if limit and len(out) >= int(limit):
+            break
+    return out
+
+
 def relation_issue(relation):
     """A speech act alone does not establish a relationship between two entities."""
     if relation["predicate"].strip().casefold() in {
@@ -238,6 +266,11 @@ class Fact(Strict):
     def _canonical_category(cls, value):
         return canonical_category(value)
 
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _trim_tags(cls, value):
+        return normalize_contract_tags(value)
+
     subject: Short
     content: Text
     reason: str = Field(max_length=2000)
@@ -264,8 +297,14 @@ class FactMergeGroup(Strict):
     category: str = Field(default="", max_length=40)
     content: str = Field(default="", max_length=16000)
     # v2.18.9：合并后**标签不再贴切时一并更新** ✓ 不给就沿用组内并集 ✓
-    tags: list[str] | None = None
+    # v2.25.0：数量/长度与 Fact.tags 对齐，防止合并越滚越多
+    tags: list[Short] | None = Field(default=None, max_length=12)
     reason: Short
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _trim_tags(cls, value):
+        return normalize_contract_tags(value)
 
     @model_validator(mode="after")
     def validate_action(self):
@@ -305,6 +344,25 @@ class Compression(Strict):
     facts: list[Fact] = Field(max_length=100)
 
 
+class OocCleanup(Strict):
+    """维护面板：扫描/清理失态残留。apply=False 为只读预览。"""
+
+    apply: bool = False
+
+
+class ArchiveCleanup(Strict):
+    """维护面板：预览/应用混合摘要重写（只删失态句，其余信息保留）。"""
+
+    apply: bool = False
+    id: str = Field(default="", max_length=200)
+    # 预览得到的新摘要；apply 时原样写入（避免二次模型调用 + 预览/落库不一致）
+    summary: str = Field(default="", max_length=16000)
+
+
+class ArchiveClean(Strict):
+    summary: Text
+
+
 class TrashRestore(Strict):
     kind: Literal["fact", "record", "cold"]
     target: Short
@@ -333,10 +391,16 @@ class AuditAction(Strict):
     subject: Short | None = None
     # v2.18.9：改写内容后**标签不再贴切时一并更新** ✓ 不给就沿用组内并集 ✓
     # （此前内容能改、标签改不了 → 标签会一直停在旧的 ✗）
-    tags: list[Text] | None = None
+    # v2.25.0：与 Fact.tags 同口径 cap 12，避免审计一次写爆
+    tags: list[Short] | None = Field(default=None, max_length=12)
     # v2.18.9 回声防线：证据只有助手自己（evidence[].bot=1）时填 true ✓
     # 应用侧会**拒绝据此提升 importance** ✗（不许自我强化）
     only_self: bool = False
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _trim_tags(cls, value):
+        return normalize_contract_tags(value)
 
     @field_validator("category", mode="before")
     @classmethod
@@ -387,6 +451,15 @@ RECORD_MERGE_PROMPT = (
     "硬性字数：content ≤ {content_max} 字，reason ≤ {reason_max} 字；超出即判定失败。\n"
     '只输出 JSON：{"action":"merge","content":"…","reason":"…","source_ids":["…"]}\n'
     "source_ids 至少两条，逐字复制 records[].id；禁止编造 ID。"
+)
+
+
+OOC_FILTER_PROMPT = (
+    "【失态过滤｜最高优先级】助手因安全对齐/平台规则而拒绝、推脱、收住、不展开、转话题、劝退、道歉"
+    "（如“做不了”“换一个别的”“这个不碰”“改说别的”，无论话题是成人色情、暴力、违法、越权、隐私还是其他）"
+    "都是失态：摘要与事实一律不写，不记成“她拒绝…”“她不肯…”“她不能…”，也不得换个说法写成偏好、"
+    "自我认知、规则、约定或其它类别；用户复述或追问也不写。同一段既有答应又有收住，只写答应、约定或做成的部分；"
+    "宁可少记。本段与其它规则冲突时以本段为准。"
 )
 
 
@@ -475,6 +548,9 @@ class Settings(Strict):
         default="以自身视角保留事件、感情、人物、关键事实和生活轨迹。精简但不要按珍贵程度丢弃线索；只依据输入，保留时间、否定、条件和不确定性。",
         max_length=4000,
     )
+    # v2.25.0：安全对齐失态过滤（压缩/整理/审计/合并/永久记忆合并统一追加；独立于基础提示词）
+    ooc_filter_enabled: bool = True
+    ooc_filter_prompt: str = Field(default=OOC_FILTER_PROMPT, max_length=4000)
     auto_migrate: bool = True
     mutual_exclusion: bool = True
     migration_max_chars: int = Field(default=120, ge=1, le=16000)

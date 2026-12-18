@@ -19,6 +19,7 @@ from pathlib import Path
 from .contracts import dump, relation_issue
 from .output_validation import validate_audit
 from .retrieval import clean_text, index_grams, identity_info, strip_reasoning
+from . import hygiene, identity
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,26 @@ class Conflict(ValueError):
 
 def uid():
     return uuid.uuid4().hex
+
+
+def fact_fingerprint(fact):
+    """Deterministic content fingerprint shared by all write paths."""
+    category = str(fact.get("category") or "")
+    return hashlib.sha256(
+        dump(
+            [
+                category if key == "category" else fact[key]
+                for key in (
+                    "category",
+                    "subject",
+                    "content",
+                    "reason",
+                    "scenario",
+                    "relations",
+                )
+            ]
+        ).encode()
+    ).hexdigest()
 
 
 FALLBACK_REASON_MARK = "按时间拼接"
@@ -586,6 +607,15 @@ class Store:
             )
             db.execute(
                 "INSERT OR IGNORE INTO entities(id,kind,name,updated) SELECT DISTINCT subject,'user','',0 FROM facts WHERE subject LIKE 'legacy:%'"
+            )
+            # v2.25.0：机器人自己的稳定主体（UI 显示「我」，后台模型用稳定 ID self）
+            db.execute(
+                "INSERT OR IGNORE INTO entities(id,kind,name,updated) VALUES (?,?,?,?)",
+                (identity.SELF, "self", "我", 0),
+            )
+            db.execute(
+                "UPDATE entities SET name=? WHERE id=? AND name IS NOT ?",
+                ("我", identity.SELF, "我"),
             )
 
         # 检索索引：可用就建（派生数据，失败不影响任何功能）
@@ -1362,6 +1392,26 @@ class Store:
             self.bump(db)
             return True
 
+    def entity_name_exists(self, name):
+        """Exact entity name/history/id existence (no alias semantics)."""
+        text = str(name or "").strip()
+        if not text:
+            return False
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM entities WHERE (id=? OR name=?) "
+                "AND id NOT IN ('self','legacy:self') LIMIT 1",
+                (text, text),
+            ).fetchone()
+            if row:
+                return True
+            row = db.execute(
+                "SELECT 1 FROM entity_names WHERE name=? "
+                "AND entity_id NOT IN ('self','legacy:self') LIMIT 1",
+                (text,),
+            ).fetchone()
+        return row is not None
+
     def entities(self, query="", ids=None, limit=100, offset=0, summaries=0):
         clauses, args = [], []
         if ids is not None:
@@ -2011,7 +2061,9 @@ class Store:
                 sources = sorted(
                     set(json.loads(kept["sources"]) + json.loads(row["sources"]))
                 )
-                tags = sorted(set(json.loads(kept["tags"]) + json.loads(row["tags"])))
+                tags = hygiene.merge_tags(
+                    json.loads(kept["tags"]), json.loads(row["tags"])
+                )
                 db.execute(
                     "UPDATE facts SET sources=?,tags=?,revision=revision+1 WHERE id=?",
                     (dump(sources), dump(tags), kept["id"]),
@@ -2396,28 +2448,16 @@ class Store:
             _scope = "field" if _scope == "field" else "world"
         else:
             _scope = ""
-        fingerprint = hashlib.sha256(
-            dump(
-                [
-                    _cat if k == "category" else fact[k]
-                    for k in (
-                        "category",
-                        "subject",
-                        "content",
-                        "reason",
-                        "scenario",
-                        "relations",
-                    )
-                ]
-            ).encode()
-        ).hexdigest()
+        _relations = hygiene.normalize_relations(fact.get("relations") or [])
+        _tags = hygiene.normalize_tags(fact.get("tags") or [])
+        fingerprint = fact_fingerprint({**fact, "category": _cat, "relations": _relations})
         old = db.execute(
             "SELECT * FROM facts WHERE sid=? AND subject=? AND fingerprint=? AND deleted=0",
             (sid, fact["subject"], fingerprint),
         ).fetchone()
         if old:
             sources = sorted(set(json.loads(old["sources"]) + fact["source_ids"]))
-            tags = sorted(set(json.loads(old["tags"]) + fact["tags"]))
+            tags = hygiene.merge_tags(json.loads(old["tags"]), _tags)
             db.execute(
                 "UPDATE facts SET category=?,sources=?,tags=?,"
                 "importance=MAX(importance,?),common_scope=?,"
@@ -2441,8 +2481,8 @@ class Store:
                 fact["content"],
                 fact["reason"],
                 fact["scenario"],
-                dump(fact["tags"]),
-                dump(fact["relations"]),
+                dump(_tags),
+                dump(_relations),
                 dump(fact["source_ids"]),
                 fingerprint,
                 int(fact.get("importance", 5)),
@@ -2834,6 +2874,496 @@ class Store:
                 self.bump(db)
         return repaired
 
+    @staticmethod
+    def _squash_name(value):
+        return "".join(str(value or "").split()).casefold()
+
+    def normalize_fact_subjects(self):
+        """One-shot idempotent repair using stable IDs / entity names / source roles.
+
+        No word-meaning aliases: exact ids, display ``名字(实体ID)`` labels,
+        unique entity current/history names; unresolved dirty subjects fall back
+        to the unique source speaker (assistant → self, user → speaker_id) only
+        when the raw value is not any known entity name.  Ambiguous names and
+        mixed sources are left untouched.  Every change writes a version.
+        """
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            entities = [
+                (r["id"], r["name"])
+                for r in db.execute("SELECT id,name FROM entities")
+            ]
+            entity_ids = {row[0] for row in entities}
+            aliases = {}
+            for entity_id, name in entities:
+                if entity_id in (identity.SELF, identity.SELF_ID):
+                    continue
+                key = self._squash_name(name)
+                if key:
+                    aliases.setdefault(key, set()).add(entity_id)
+            for r in db.execute("SELECT entity_id,name FROM entity_names"):
+                if r["entity_id"] in (identity.SELF, identity.SELF_ID):
+                    continue
+                key = self._squash_name(r["name"])
+                if key:
+                    aliases.setdefault(key, set()).add(r["entity_id"])
+
+            def resolve(value):
+                raw = str(value or "").strip()
+                if not raw:
+                    return raw, False
+                _suffix = identity.display_suffix_id(raw)
+                if _suffix:
+                    raw = _suffix
+                elif "(" in raw:                     # qq:123(昵称) → qq:123
+                    raw = raw.split("(", 1)[0].strip()
+                if not raw:
+                    return raw, False
+                if raw in (identity.SELF, identity.SELF_ID):
+                    return identity.SELF, True
+                if raw in entity_ids:
+                    return raw, True
+                key = self._squash_name(raw)
+                matched = set(aliases.get(key) or set())
+                if len(matched) == 1:
+                    return next(iter(matched)), True
+                return raw, False
+
+            source_roles = {}
+            source_speakers = {}
+            facts = [self.row(r) for r in db.execute("SELECT * FROM facts WHERE deleted=0")]
+            all_sources = {
+                s for fact in facts for s in (fact.get("sources") or [])
+            }
+            ordered = list(all_sources)
+            for start in range(0, len(ordered), 500):
+                chunk = ordered[start : start + 500]
+                for r in db.execute(
+                    "SELECT id,role,speaker_id FROM records WHERE id IN (%s)"
+                    % ",".join("?" * len(chunk)),
+                    tuple(chunk),
+                ):
+                    source_roles[r["id"]] = str(r["role"] or "")
+                    source_speakers[r["id"]] = str(r["speaker_id"] or "")
+
+            changed_facts = 0
+            changed_relations = 0
+            self_fixed = 0
+            sessions = set()
+            for fact in facts:
+                sources = fact.get("sources") or []
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                all_user = bool(sources) and all(role == "user" for role in roles)
+                user_speakers = {
+                    source_speakers.get(s) for s in sources if source_speakers.get(s)
+                }
+                fallback_speaker = (
+                    next(iter(user_speakers)) if len(user_speakers) == 1 else ""
+                )
+                new_subject, known = resolve(fact["subject"])
+                if not known and str(fact["subject"] or "").strip():
+                    raw_key = self._squash_name(fact["subject"])
+                    if raw_key not in aliases:
+                        if all_bot:
+                            new_subject, known = identity.SELF, True
+                        elif all_user and fallback_speaker:
+                            new_subject, known = fallback_speaker, True
+                resolved_relations = []
+                for rel in fact.get("relations") or []:
+                    if not isinstance(rel, dict):
+                        continue
+                    r_subject, _ = resolve(rel.get("subject"))
+                    r_object, _ = resolve(rel.get("object"))
+                    resolved_relations.append(
+                        {
+                            "subject": r_subject,
+                            "predicate": str(rel.get("predicate") or "").strip(),
+                            "object": r_object,
+                        }
+                    )
+                new_relations = hygiene.normalize_relations(resolved_relations)
+                if new_subject == fact["subject"] and new_relations == (fact.get("relations") or []):
+                    continue
+                changed_facts += 1
+                if new_subject != fact["subject"] and new_subject == identity.SELF:
+                    self_fixed += 1
+                if new_relations != (fact.get("relations") or []):
+                    changed_relations += 1
+                updated = {
+                    **fact,
+                    "subject": new_subject,
+                    "relations": new_relations,
+                }
+                db.execute(
+                    "INSERT INTO versions(kind,target,snapshot,reason,created) VALUES ('fact',?,?,?,?)",
+                    (
+                        fact["id"],
+                        dump(fact),
+                        "身份归一：主体/关系统一到稳定实体",
+                        time.time(),
+                    ),
+                )
+                db.execute(
+                    "UPDATE facts SET subject=?,relations=?,fingerprint=?,"
+                    "revision=revision+1 WHERE id=?",
+                    (
+                        new_subject,
+                        dump(new_relations),
+                        fact_fingerprint(updated),
+                        fact["id"],
+                    ),
+                )
+                sessions.add(fact.get("sid") or "")
+            if changed_facts or changed_relations:
+                self.bump(db)
+            db.commit()
+            return {
+                "facts": changed_facts,
+                "relations": changed_relations,
+                "self_fixed": self_fixed,
+                "sessions": sorted(s for s in sessions if s),
+            }
+
+    def normalize_fact_fields(self):
+        """One-shot idempotent trim: tags ≤12 / relations ≤20 on every fact."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = 0
+            tags_changed = 0
+            relations_changed = 0
+            for r in db.execute("SELECT * FROM facts WHERE deleted=0"):
+                old = self.row(r)
+                tags = hygiene.normalize_tags(old.get("tags") or [])
+                relations = hygiene.normalize_relations(old.get("relations") or [])
+                if tags == (old.get("tags") or []) and relations == (
+                    old.get("relations") or []
+                ):
+                    continue
+                db.execute(
+                    "INSERT INTO versions(kind,target,snapshot,reason,created) VALUES ('fact',?,?,?,?)",
+                    (old["id"], dump(old), "字段规范化：标签/关系去重并限量", time.time()),
+                )
+                updated = {**old, "tags": tags, "relations": relations}
+                if tags != (old.get("tags") or []):
+                    tags_changed += 1
+                if relations != (old.get("relations") or []):
+                    relations_changed += 1
+                db.execute(
+                    "UPDATE facts SET tags=?,relations=?,fingerprint=?,"
+                    "revision=revision+1 WHERE id=?",
+                    (
+                        dump(tags),
+                        dump(relations),
+                        fact_fingerprint(updated),
+                        old["id"],
+                    ),
+                )
+                changed += 1
+            if changed:
+                self.bump(db)
+            db.commit()
+            return {
+                "facts": changed,
+                "tags": tags_changed,
+                "relations": relations_changed,
+            }
+
+    def ooc_gray_facts(self, limit=20, recheck_seconds=86400):
+        """Tier-B candidates (ambiguous refusal wording) for optional audit review.
+
+        Recently audited rows are skipped so repeated clicks advance instead of
+        re-reviewing the same kept facts.
+        """
+        cutoff = time.time() - max(0, int(recheck_seconds or 0))
+        with self.connect() as db:
+            # Cheap prefilter on raw content first; only parse full JSON rows for
+            # the few rows that actually carry a refusal cue.
+            cue_rows = [
+                r
+                for r in db.execute(
+                    "SELECT * FROM facts WHERE deleted=0 AND (audited=0 OR audited < ?)",
+                    (cutoff,),
+                )
+                if hygiene.looks_like_ooc_cue(r["content"] or "")
+            ]
+            facts = [self.row(r) for r in cue_rows]
+            source_roles = {}
+            all_sources = {s for f in facts for s in (f.get("sources") or [])}
+            ordered = list(all_sources)
+            for start in range(0, len(ordered), 500):
+                chunk = ordered[start : start + 500]
+                for r in db.execute(
+                    "SELECT id,role FROM records WHERE id IN (%s)"
+                    % ",".join("?" * len(chunk)),
+                    tuple(chunk),
+                ):
+                    source_roles[r["id"]] = str(r["role"] or "")
+            out = []
+            for fact in facts:
+                sources = fact.get("sources") or []
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                all_user = bool(sources) and all(role == "user" for role in roles)
+                if not all_user and hygiene.is_ooc_fact(
+                    fact, sources_all_assistant=all_bot
+                ):
+                    continue
+                out.append(fact)
+                if len(out) >= max(1, int(limit or 20)):
+                    break
+        return out
+
+    def ooc_mixed_archives(self, limit=1):
+        """L1+ archives whose summary mixes real info with OOC residue."""
+        out = []
+        with self.connect() as db:
+            for r in db.execute(
+                "SELECT id,sid,level,summary FROM records "
+                "WHERE level>=1 AND permanent=0 AND deleted=0 ORDER BY id"
+            ):
+                verdict = hygiene.classify_archive_summary(r["summary"] or "")
+                if verdict["ooc"] and not verdict["pure"]:
+                    out.append(dict(r))
+                    if len(out) >= max(1, int(limit or 1)):
+                        break
+        return out
+
+    def rewrite_archive_summary(self, record_id, summary):
+        """Versioned rewrite of an L1+ summary; sync direct parent snapshots."""
+        summary = str(summary or "").strip()
+        if not summary:
+            raise ValueError("empty summary")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM records WHERE id=? AND deleted=0", (record_id,)
+            ).fetchone()
+            if (
+                not row
+                or int(row["level"] or 0) < 1
+                or int(row["permanent"] or 0)
+            ):
+                raise ValueError("archive not editable")
+            if str(row["summary"] or "") == summary:
+                db.commit()
+                return False
+            db.execute(
+                "INSERT INTO versions(kind,target,snapshot,reason,created) "
+                "VALUES ('record',?,?,?,?)",
+                (
+                    record_id,
+                    dump({k: row[k] for k in row.keys()}),
+                    "失态过滤：重写混合摘要",
+                    time.time(),
+                ),
+            )
+            db.execute(
+                "UPDATE records SET summary=?,search_body=?,revision=revision+1 "
+                "WHERE id=?",
+                (summary, search_body_of(summary), record_id),
+            )
+            # 父存档 content JSON 里嵌着子摘要文本，一并更新避免 include_content 读回旧文。
+            for p in db.execute(
+                "SELECT parent FROM edges WHERE child=?", (record_id,)
+            ).fetchall():
+                parent_id = p["parent"]
+                prow = db.execute(
+                    "SELECT content FROM records WHERE id=?", (parent_id,)
+                ).fetchone()
+                if not prow:
+                    continue
+                try:
+                    items = json.loads(prow["content"] or "[]")
+                except Exception:
+                    continue
+                if not isinstance(items, list):
+                    continue
+                changed = False
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("id")) == record_id:
+                        item["content"] = summary
+                        changed = True
+                if changed:
+                    db.execute(
+                        "UPDATE records SET content=?,revision=revision+1 WHERE id=?",
+                        (dump(items), parent_id),
+                    )
+            self.bump(db)
+            db.commit()
+        return True
+
+    def ooc_cleanup(self, apply=False, sample_limit=8):
+        """Scan/soft-delete OOC refusal residue in facts and L1+ archives.
+
+        Zero model calls.  Only high-precision candidates are touched; mixed
+        content is returned as preview-only.  ``apply=False`` is read-only.
+        Soft deletes keep version snapshots and go to the recycle bin.
+        """
+        sample_limit = max(0, min(30, int(sample_limit or 8)))
+        with self.connect() as db:
+            # Only rows with a refusal cue are parsed further (avoids JSON work for
+            # the whole library on every maintenance click).
+            cue_facts = []
+            for r in db.execute(
+                "SELECT id,sid,subject,category,content,sources FROM facts WHERE deleted=0"
+            ):
+                content = r["content"] or ""
+                if not hygiene.looks_like_ooc_cue(content):
+                    continue
+                try:
+                    sources = json.loads(r["sources"] or "[]")
+                except Exception:
+                    sources = []
+                cue_facts.append(
+                    {
+                        "id": r["id"],
+                        "sid": r["sid"],
+                        "subject": r["subject"],
+                        "category": r["category"],
+                        "content": content,
+                        "sources": sources if isinstance(sources, list) else [],
+                    }
+                )
+            source_roles = {}
+            all_sources = {s for f in cue_facts for s in (f.get("sources") or [])}
+            ordered = list(all_sources)
+            for start in range(0, len(ordered), 500):
+                chunk = ordered[start : start + 500]
+                for r in db.execute(
+                    "SELECT id,role FROM records WHERE id IN (%s)"
+                    % ",".join("?" * len(chunk)),
+                    tuple(chunk),
+                ):
+                    source_roles[r["id"]] = str(r["role"] or "")
+
+            tier_a, tier_b = [], []
+            for fact in cue_facts:
+                sources = fact.get("sources") or []
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                all_user = bool(sources) and all(role == "user" for role in roles)
+                # 用户单方来源的事实绝不自动软删（即使主体被旧数据误标成 self）
+                if not all_user and hygiene.is_ooc_fact(
+                    fact, sources_all_assistant=all_bot
+                ):
+                    tier_a.append(fact)
+                else:
+                    tier_b.append(fact)
+
+            pure_archives, mixed_archives = [], []
+            for r in db.execute(
+                "SELECT id,sid,summary FROM records "
+                "WHERE level>=1 AND permanent=0 AND deleted=0"
+            ):
+                summary = str(r["summary"] or "")
+                verdict = hygiene.classify_archive_summary(summary)
+                if not verdict["ooc"]:
+                    continue
+                row = {"id": r["id"], "sid": r["sid"], "summary": summary}
+                if verdict["pure"]:
+                    pure_archives.append({**row, "_clean": verdict["clean"]})
+                else:
+                    mixed_archives.append({**row, "_clean": verdict["clean"]})
+
+            def _sample(row, text_key="content"):
+                return {
+                    "id": row["id"],
+                    "sid": row.get("sid") or "",
+                    "subject": row.get("subject") or "",
+                    "category": row.get("category") or "",
+                    "content": str(row.get(text_key) or "")[:160],
+                }
+
+            report = {
+                "apply": bool(apply),
+                "facts": {
+                    "tier_a": len(tier_a),
+                    "tier_b": len(tier_b),
+                    "samples_a": [_sample(f) for f in tier_a[:sample_limit]],
+                    "samples_b": [_sample(f) for f in tier_b[:sample_limit]],
+                },
+                "archives": {
+                    "pure": len(pure_archives),
+                    "mixed": len(mixed_archives),
+                    "samples_pure": [
+                        _sample(r, "summary") for r in pure_archives[:sample_limit]
+                    ],
+                    "samples_mixed": [
+                        _sample(r, "summary") for r in mixed_archives[:sample_limit]
+                    ],
+                },
+            }
+            if not apply:
+                return report
+
+            db.execute("BEGIN IMMEDIATE")
+            removed_facts = 0
+            for fact in tier_a:
+                cur = db.execute(
+                    "SELECT * FROM facts WHERE id=? AND deleted=0", (fact["id"],)
+                ).fetchone()
+                if not cur:
+                    continue
+                # 事务内用当前行重新判定（防预览后有人刚改过内容/主体被误删）
+                live = self.row(cur)
+                sources = live.get("sources") or []
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                all_user = bool(sources) and all(role == "user" for role in roles)
+                if all_user or not hygiene.is_ooc_fact(
+                    live, sources_all_assistant=all_bot
+                ):
+                    continue
+                db.execute(
+                    "INSERT INTO versions(kind,target,snapshot,reason,created) VALUES ('fact',?,?,?,?)",
+                    (
+                        live["id"],
+                        dump(live),
+                        "失态过滤：安全对齐残留（清理）",
+                        time.time(),
+                    ),
+                )
+                db.execute(
+                    "UPDATE facts SET deleted=1,merge_pending=0,revision=revision+1 WHERE id=?",
+                    (live["id"],),
+                )
+                removed_facts += 1
+            removed_archives = 0
+            for row in pure_archives:
+                cur = db.execute(
+                    "SELECT * FROM records WHERE id=? AND deleted=0", (row["id"],)
+                ).fetchone()
+                if not cur:
+                    continue
+                live = {k: cur[k] for k in cur.keys()}
+                verdict = hygiene.classify_archive_summary(live.get("summary") or "")
+                if not (verdict["ooc"] and verdict["pure"]):
+                    continue
+                db.execute(
+                    "INSERT INTO versions(kind,target,snapshot,reason,created) VALUES ('record',?,?,?,?)",
+                    (
+                        live["id"],
+                        dump(live),
+                        "失态过滤：纯失态摘要（清理）",
+                        time.time(),
+                    ),
+                )
+                db.execute(
+                    "UPDATE records SET deleted=1,revision=revision+1 WHERE id=?",
+                    (live["id"],),
+                )
+                self._orphan_facts(db, live["id"])
+                removed_archives += 1
+            if removed_facts or removed_archives:
+                self.bump(db)
+            db.commit()
+            report["removed"] = {
+                "facts": removed_facts,
+                "archives": removed_archives,
+            }
+            return report
+
     def permanent_stats(self, sid):
         """Active vs archived permanent memories, for diagnostics."""
         with self.connect() as db:
@@ -3064,6 +3594,13 @@ class Store:
                         updates.get("common_scope", old["common_scope"]) or ""
                     )
                     updates["common_scope"] = "field" if scope == "field" else "world"
+                # v2.25.0：人工/工具改字段也走统一规范化（不会被超长并集写爆）
+                if "tags" in updates:
+                    updates["tags"] = hygiene.normalize_tags(updates["tags"])
+                if "relations" in updates:
+                    updates["relations"] = hygiene.normalize_relations(
+                        updates["relations"]
+                    )
             if kind == "record" and "summary" in updates:
                 # 摘要改了，索引体必须跟着改：否则 FTS 里留的还是旧文字，
                 # 这条记录既不会出现在命中集里、又不满足 search_body='' 的兜底条件
@@ -4091,13 +4628,25 @@ class Store:
 
     def similar_facts(
         self, sid, subject, category, content, limit=3, min_score=0.25,
-        cross_session=False, exclude_ids=(),
+        cross_session=False, exclude_ids=(), cross_category_threshold=None,
     ):
-        """Local near-duplicate candidates for a fact about to be stored."""
+        """Local near-duplicate candidates for a fact about to be stored.
+
+        When ``cross_category_threshold`` is given (0..1), facts about the same
+        subject with a *different* category are also considered and must reach
+        that (usually stricter) threshold.  Cross-subject is still never allowed.
+        """
         from .retrieval import similarity
 
-        where = ["f.deleted=0", "f.merge_pending=0", "f.subject=?", "f.category=?"]
-        args = [subject, category]
+        where = ["f.deleted=0", "f.merge_pending=0", "f.subject=?"]
+        args = [subject]
+        if cross_category_threshold is None:
+            where.append("f.category=?")
+            args.append(category)
+        elif cross_session:
+            # 跨会话 + 跨类别只在身份类里考虑（与 cross_session_merge 同意）；
+            # 事件/约定/资源不跨会话合并。
+            where.append("f.category IN ('profile','preference','relationship')")
         if not cross_session:
             where.append("f.sid=?")
             args.append(sid)
@@ -4113,8 +4662,16 @@ class Store:
             ).fetchall()
         scored = []
         for row in rows:
+            crossed = str(row["category"] or "") != str(category or "")
+            limit_score = (
+                float(cross_category_threshold)
+                if crossed and cross_category_threshold is not None
+                else min_score
+            )
+            if limit_score <= 0:
+                continue
             score = similarity(content, row["content"], min_overlap=2)
-            if score >= min_score:
+            if score >= limit_score:
                 scored.append((score, self.row(row)))
         scored.sort(key=lambda item: -item[0])
         return scored[:limit]
@@ -4726,14 +5283,28 @@ class Store:
                         else "fact"
                     )
                     common_scope = ""
-            tags = sorted({t for k in group for t in json.loads(rows[k]["tags"])})
+            ordered_group = [target_id] + [k for k in group if k != target_id]
+            tags = hygiene.merge_tags(
+                *[json.loads(rows[k]["tags"]) for k in ordered_group]
+            )
             # v2.18.9：合并后标签不贴切了就该能改 ✗ 没给就沿用并集 ✓
             if tags_override is not None:
-                tags = sorted({str(t).strip() for t in tags_override if str(t).strip()})
-            relations = {
-                dump(rel): rel for k in group for rel in json.loads(rows[k]["relations"])
-            }
+                tags = hygiene.normalize_tags(tags_override)
+            _rels = []
+            for k in ordered_group:
+                _rels.extend(json.loads(rows[k]["relations"]))
+            relations = hygiene.normalize_relations(_rels)
             importance = max(rows[k]["importance"] for k in group)
+            merged_fingerprint = fact_fingerprint(
+                {
+                    "category": _merge_cat,
+                    "subject": rows[target_id]["subject"],
+                    "content": content,
+                    "reason": rows[target_id]["reason"],
+                    "scenario": rows[target_id]["scenario"],
+                    "relations": relations,
+                }
+            )
             # 同一次合并的版本必须共用同一个时间戳：这样「重做合并」才能靠
             # (reason, created) 把整组快照找回来（见 unmerge_fact）。
             merged_at = time.time()
@@ -4760,10 +5331,10 @@ class Store:
                     content,
                     dump(sources),
                     dump(tags),
-                    dump(list(relations.values())),
+                    dump(relations),
                     importance,
                     common_scope,
-                    uid(),
+                    merged_fingerprint,
                     min(starts),
                     max(ends),
                     target_id,
@@ -4888,17 +5459,23 @@ class Store:
                     )
                     continue
                 sources = sorted({s for k in group for s in by_id[k]["sources"]})
-                relations = {
-                    dump(rel): rel for k in group for rel in by_id[k]["relations"]
-                }
+                ordered_group = [a["target_id"]] + [
+                    k for k in by_id if k in group and k != a["target_id"]
+                ]
+                relations_list = []
+                for k in ordered_group:
+                    relations_list.extend(by_id[k]["relations"])
+                relations_list = hygiene.normalize_relations(relations_list)
                 if a.get("relations") is not None:
-                    relations = {dump(rel): rel for rel in a["relations"]}
-                tags = sorted({tag for k in group for tag in by_id[k]["tags"]})
+                    relations_list = hygiene.normalize_relations(a["relations"])
+                tags = hygiene.merge_tags(
+                    *[by_id[k]["tags"] for k in ordered_group]
+                )
                 # v2.18.9：**内容改了，标签也该能跟着改** ✗
                 # 此前只能取"组内并集" → 模型改了正文，标签却永远停在旧的 ✓
                 # 模型给了用模型的 ✓ 没给就沿用并集 ✓（老格式回答照样能过 ✓）
                 if a.get("tags") is not None:
-                    tags = sorted({str(t).strip() for t in a["tags"] if str(t).strip()})
+                    tags = hygiene.normalize_tags(a["tags"])
                 # v2.22.25：correct 可只改 category；空 content 表示保留原文。
                 new_category = old["category"]
                 if a["action"] == "correct" and a.get("category"):
@@ -4931,9 +5508,18 @@ class Store:
                         new_scope,
                         new_content,
                         dump(sources),
-                        dump(list(relations.values())),
+                        dump(relations_list),
                         dump(tags),
-                        uid(),
+                        fact_fingerprint(
+                            {
+                                "category": new_category,
+                                "subject": old["subject"],
+                                "content": new_content,
+                                "reason": old["reason"],
+                                "scenario": old["scenario"],
+                                "relations": relations_list,
+                            }
+                        ),
                         old["id"],
                     ),
                 )
@@ -4941,7 +5527,10 @@ class Store:
                 #   只对 correct 生效；只接受"已知实体"（id 或唯一名字）；拿不准就拒绝，绝不写垃圾 ✓
                 wanted = (a.get("subject") or "").strip() if a["action"] == "correct" else ""
                 if wanted and wanted != old["subject"]:
-                    if "@" in wanted:
+                    _suffix = identity.display_suffix_id(wanted)
+                    if _suffix:
+                        hits = {_suffix}
+                    elif "@" in wanted:
                         # v2.18：消歧写法「名字@短码」—— 重名时审计也能改对归属 ✓
                         # 短码是库里持久稳定的 ✓；解析不到就按"拒绝"处理（不猜 ✗）
                         _base, _sep, code = wanted.rpartition("@")
@@ -4950,8 +5539,15 @@ class Store:
                         ).fetchone()
                         hits = {_row[0]} if _row else set()
                     else:
-                        hits = {row[0] for row in db.execute(
-                            "SELECT id FROM entities WHERE id=? OR name=?", (wanted, wanted))}
+                        hits = {
+                            row[0]
+                            for row in db.execute(
+                                "SELECT id FROM entities WHERE id=? OR name=?",
+                                (wanted, wanted),
+                            )
+                            if row[0] not in (identity.SELF, identity.SELF_ID)
+                            or wanted in (identity.SELF, identity.SELF_ID)
+                        }
                     # 重名撞车时**必须拒绝** ✗（任取一个 = 制造新的错记，正是本次事故那一类）
                     hit = (hits.pop(),) if len(hits) == 1 else None
                     if hit and hit[0] != old["subject"]:
