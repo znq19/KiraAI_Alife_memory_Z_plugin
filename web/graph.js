@@ -79,9 +79,11 @@ function drawMemoryGraph(container, facts, mode, names, openFact, onNode, select
       const a = relation.subject,
         b = relation.object;
       const dimension = b.startsWith("dimension:");
+      const labelOf = (id) =>
+        names[id] || (id === "self" || id === "legacy:self" ? "我" : id);
       if (
-        add(a, names[a] || a) &&
-        add(b, dimension ? labels[fact.category] : names[b] || b, dimension)
+        add(a, labelOf(a)) &&
+        add(b, dimension ? labels[fact.category] : labelOf(b), dimension)
       ) {
         edges.push({ a, b, label: relation.predicate, fact });
       }

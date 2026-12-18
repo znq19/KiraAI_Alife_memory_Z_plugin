@@ -1402,9 +1402,10 @@ class Store:
             args.append(dump(list(ids)))
         if query:
             clauses.append(
-                "(instr(lower(e.id),lower(?))>0 OR EXISTS (SELECT 1 FROM entity_names n WHERE n.entity_id=e.id AND instr(lower(n.name),lower(?))>0))"
+                "(instr(lower(e.id),lower(?))>0 OR EXISTS (SELECT 1 FROM entity_names n WHERE n.entity_id=e.id AND instr(lower(n.name),lower(?))>0)"
+                " OR (e.id='self' AND lower(?) IN ('助手自己','助手自己(我)')))"
             )
-            args.extend([query, query])
+            args.extend([query, query, str(query).strip()])
         with self.connect() as db:
             rows = [
                 dict(r)

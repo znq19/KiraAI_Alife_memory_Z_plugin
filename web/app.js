@@ -3337,7 +3337,8 @@ async function loadNames() {
 function openName(n) {
   $$(".dialog-error").forEach((e) => e.remove());
   selectedName = n;
-  $("#nameIdentity").textContent = n.id + " · " + (n.identity_note || "");
+  $("#nameIdentity").textContent =
+    (n.id === "self" || n.id === "legacy:self" ? "我" : n.id) + " · " + (n.identity_note || "");
   $("#lookupName").disabled = !n.lookup_id;
   $("#lookupName").title = n.lookup_id
     ? "按稳定账号查询平台名称"
@@ -3767,7 +3768,7 @@ async function openProfile(entityId) {
   $("#profileTitle").textContent =
     (p.entity.name || p.entity.label || "实体") + " 的画像";
   $("#profileMeta").textContent =
-    p.entity.id +
+    (p.entity.id === "self" || p.entity.id === "legacy:self" ? "我" : p.entity.id) +
     " · " +
     kindLabel(p.entity.kind) +
     " · 事实 " + (stats.facts || 0) +

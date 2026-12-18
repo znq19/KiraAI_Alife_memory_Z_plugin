@@ -1162,7 +1162,9 @@ class Engine:
         value = bare_id(subject)
         if not value:
             return value
-        if value in names:
+        if value in names and (
+            allow_self or value not in (identity.SELF, identity.SELF_ID)
+        ):
             return value
         key = squeeze(value)
         matched_alias = set((aliases or {}).get(key) or set())
@@ -1185,7 +1187,9 @@ class Engine:
         matched = [
             entity_id
             for entity_id, name in (names or {}).items()
-            if name and squeeze(name) == key
+            if name
+            and squeeze(name) == key
+            and (allow_self or entity_id not in (identity.SELF, identity.SELF_ID))
         ]
         if len(matched) == 1:
             return matched[0]

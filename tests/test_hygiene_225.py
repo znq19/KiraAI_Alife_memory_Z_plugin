@@ -193,6 +193,12 @@ class TestIdentity(Base):
         assert eng.resolve_subject_value("AI", names2, aliases2) == "qq:2"
         assert eng.resolve_subject_value("我", names2, aliases2) == "self"
         assert eng.resolve_subject_value("bot", names2, aliases2) == "self"
+        # 用户来源事实（allow_self=False）时，即使 names 含 self→我 也不能归 self
+        names3 = {"self": "我", "qq:1": "小明"}
+        aliases3 = {"我": {"self"}, "小明": {"qq:1"}}
+        assert eng.resolve_subject_value("我", names3, aliases3, allow_self=False) == "我"
+        assert eng.resolve_subject_value("self", names3, aliases3, allow_self=False) == "self"
+        assert eng.resolve_subject_value("我", names3, aliases3) == "self"
 
     def test_relation_endpoints_self_and_dedup(self):
         eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
