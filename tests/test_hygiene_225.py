@@ -636,11 +636,15 @@ class TestLLMDisplayLabels(Base):
     def test_resolver_accepts_display_suffix_labels(self):
         eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
         names = {"qq:1": "小明", "qq:2": "小明", "qq:3": "你（自己）"}
-        aliases = {"小明": {"qq:1", "qq:2"}}
+        aliases = {"小明": {"qq:1", "qq:2"}, "你（自己）": {"qq:3"}}
         assert eng.resolve_subject_value("小明(qq:1)", names, aliases) == "qq:1"
         assert eng.resolve_subject_value("小明(qq:2)", names, aliases) == "qq:2"
         assert eng.resolve_subject_value("你（自己）(qq:3)", names, aliases) == "qq:3"
-        assert eng.resolve_subject_value("你（自己）", names, aliases) == "self"
+        # 真有同名用户时，裸「你（自己）」优先归该用户（同名安全）；没有同名用户时归 self
+        assert eng.resolve_subject_value("你（自己）", names, aliases) == "qq:3"
+        assert eng.resolve_subject_value(
+            "你（自己）", {"qq:1": "小明"}, {"小明": {"qq:1"}}
+        ) == "self"
         assert eng.resolve_subject_value("我", names, aliases) == "self"
 
     def test_storage_normalize_strips_display_suffix(self):

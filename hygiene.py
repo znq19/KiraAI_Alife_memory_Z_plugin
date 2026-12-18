@@ -103,7 +103,7 @@ _SELF_STRONG_KEYS = {
     item.casefold().replace(" ", "")
     for item in (
         "我", "我自己", "自己", "本人", "self", "legacy:self",
-        "助手自己", "机器人自身", "你（自己）", "你(自己)",
+        "助手自己", "机器人自身",
     )
 }
 # First-person tokens are the speaker of a user-only message most of the time;
