@@ -282,6 +282,9 @@ class TestCrossCategoryMerge(Base):
             payload = args[-1]
             group = payload["groups"][0]
             first, second = group["facts"][0], group["facts"][1]
+            assert {f["category"] for f in group["facts"]} == {"commitment", "self"}
+            assert group.get("categories") == ["commitment", "self"]
+            assert "category" not in group
             return json.dumps(
                 {
                     "groups": [

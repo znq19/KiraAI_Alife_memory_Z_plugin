@@ -183,9 +183,11 @@ COMPACT_SCHEMAS = {
         '             "reason": str, "action": "merge|relabel|drop", "tags": [str]?}]}\n'
         '必填：groups；每组 target_id/source_ids/reason（action=merge 时 content 不能为空）。\n'
         '上限：content 目标 ≤80 字（硬上限 150）、reason ≤15 字（硬上限 40）；tags 若给 ≤12 个。\n'
+        'facts[].category 是各条现有类别；若一组里类别不一致，组上给 categories（不给单一 category），'
+        '你必须按纠错职责选一个统一后的 category（merge/relabel/drop 都可给）。\n'
         '字段白名单：只允许上面出现过的键，多任何一个都会被拒。\n'
         '常见错误（会被拒）：action=merge 但 content 为空；source_ids 里没有要并掉的 id；\n'
-        '编造不存在的 id。'
+        '编造不存在的 id；跨类别组漏给 category。'
     ),
     "dedupe": (
         '返回 JSON（无 markdown、无额外字段）：\n'
@@ -2320,6 +2322,7 @@ class Engine:
                     facts_view.append(
                         {
                             "id": alias,
+                            "category": str(row.get("category") or ""),
                             "content": row["content"],
                             "reason": row["reason"],
                             "scenario": row["scenario"],
@@ -2350,15 +2353,22 @@ class Engine:
                         # （后台任务没有 event ✓ 拿不到 self_id ✓ 所以一律用 role 判断）
                         if str(record.get("role") or "") == "assistant":
                             evidence[-1]["bot"] = 1
-                groups_view.append(
-                    {
-                        "subject": group[0]["subject"],
-                        "category": group[0]["category"],
-                        "facts": facts_view,
-                        # 判定依据：这组事实各自的来源原文（有证据才敢「必动作」）
-                        "evidence": evidence,
-                    }
+                _cats = sorted(
+                    {str(row.get("category") or "") for row in group}
                 )
+                _group_view = {
+                    "subject": group[0]["subject"],
+                    "facts": facts_view,
+                    # 判定依据：这组事实各自的来源原文（有证据才敢「必动作」）
+                    "evidence": evidence,
+                }
+                if len(_cats) == 1:
+                    _group_view["category"] = _cats[0]
+                else:
+                    # 跨类别：不预先替模型选类别——把各自的类别摊开给合并模型，
+                    # 由它在 merge/relabel/drop 里给统一后的 category（纠错职责）。
+                    _group_view["categories"] = _cats
+                groups_view.append(_group_view)
             # ★ v2.20.2 **先审后生成**：JEV 先决定每组去向 ⇒ 只把「该合/交回大模型」的
             #   候选送给大模型（输入更小、且不会给被否决的候选白写合并正文 ✓✓）
             batch, drop_verdicts, plan_stats = await self._merge_plan_filter(batch, cfg)
