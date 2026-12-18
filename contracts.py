@@ -55,6 +55,34 @@ def canonical_category(value):
     return value
 
 
+def normalize_contract_tags(value, limit=12, max_len=40):
+    """Tolerantly trim model tag slips before strict validation.
+
+    Keeps the prompt instruction (≤12 short tags) as the primary lever, but a
+    13th/duplicate/overlong/blank tag never fails an entire job.  Non-list
+    input is returned unchanged so pydantic still reports a real type error.
+    """
+    if value is None or not isinstance(value, (list, tuple)):
+        return value
+    out, seen = [], set()
+    for raw in value:
+        if not isinstance(raw, str):
+            return value
+        text = " ".join(raw.split()).strip()
+        if not text:
+            continue
+        if max_len and len(text) > max_len:
+            text = text[:max_len].rstrip()
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+        if limit and len(out) >= int(limit):
+            break
+    return out
+
+
 def relation_issue(relation):
     """A speech act alone does not establish a relationship between two entities."""
     if relation["predicate"].strip().casefold() in {
@@ -238,6 +266,11 @@ class Fact(Strict):
     def _canonical_category(cls, value):
         return canonical_category(value)
 
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _trim_tags(cls, value):
+        return normalize_contract_tags(value)
+
     subject: Short
     content: Text
     reason: str = Field(max_length=2000)
@@ -267,6 +300,11 @@ class FactMergeGroup(Strict):
     # v2.25.0：数量/长度与 Fact.tags 对齐，防止合并越滚越多
     tags: list[Short] | None = Field(default=None, max_length=12)
     reason: Short
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _trim_tags(cls, value):
+        return normalize_contract_tags(value)
 
     @model_validator(mode="after")
     def validate_action(self):
@@ -358,6 +396,11 @@ class AuditAction(Strict):
     # v2.18.9 回声防线：证据只有助手自己（evidence[].bot=1）时填 true ✓
     # 应用侧会**拒绝据此提升 importance** ✗（不许自我强化）
     only_self: bool = False
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _trim_tags(cls, value):
+        return normalize_contract_tags(value)
 
     @field_validator("category", mode="before")
     @classmethod

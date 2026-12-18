@@ -124,6 +124,10 @@ class TestHygieneText:
             sources_all_assistant=False,
         )
 
+    def test_run_on_archive_summary_is_mixed_not_pure(self):
+        verdict = h.classify_archive_summary("聊了猫之后助手说做不了")
+        assert verdict["ooc"] is True and verdict["pure"] is False
+
     def test_tag_and_relation_caps(self):
         assert h.normalize_tags(["a", "A", " b ", "", None] + list("cdefghijklmn")) == [
             "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"
@@ -182,6 +186,13 @@ class TestIdentity(Base):
         assert eng.resolve_subject_value("小红", names, aliases) == "qq:3"
         assert eng.resolve_subject_value("小明", names, aliases) == "小明"
         assert eng.resolve_subject_value("qq:2", names, aliases) == "qq:2"
+        # 角色词当昵称的真实用户不能被 self 抢走；强第一人称仍归 self
+        names2 = {"qq:1": "助手", "qq:2": "AI"}
+        aliases2 = {"助手": {"qq:1"}, "AI": {"qq:2"}}
+        assert eng.resolve_subject_value("助手", names2, aliases2) == "qq:1"
+        assert eng.resolve_subject_value("AI", names2, aliases2) == "qq:2"
+        assert eng.resolve_subject_value("我", names2, aliases2) == "self"
+        assert eng.resolve_subject_value("bot", names2, aliases2) == "self"
 
     def test_relation_endpoints_self_and_dedup(self):
         eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
@@ -345,7 +356,7 @@ class TestCompressFilter(Base):
                             "scenario": "群聊",
                             "tags": ["拒绝"],
                             "relations": [],
-                            "source_ids": rec_ids[:1],
+                            "source_ids": [rec_ids[1]],
                             "importance": 5,
                         },
                         {
@@ -356,7 +367,7 @@ class TestCompressFilter(Base):
                             "scenario": "日常",
                             "tags": ["猫"],
                             "relations": [],
-                            "source_ids": rec_ids[:1],
+                            "source_ids": [rec_ids[1]],
                             "importance": 5,
                         },
                     ],
@@ -516,3 +527,20 @@ class TestArchiveRewrite(Base):
                 "SELECT count(*) FROM versions WHERE kind='record' AND target=?", (l1,)
             ).fetchone()[0]
         assert versions >= 1
+
+
+class TestUserFirstPersonNormalization(Base):
+    def test_user_only_first_person_subject_goes_to_speaker_not_self(self):
+        recs = self.add_records(["user", "assistant"])
+        user_rec, bot_rec = recs[0], recs[1]
+        user_fact = self.add_fact(
+            subject="我", content="我今年十八岁", source_ids=[user_rec]
+        )
+        bot_fact = self.add_fact(
+            subject="我", content="我喜欢猫", source_ids=[bot_rec]
+        )
+        report = self.store.normalize_fact_subjects()
+        assert report["facts"] >= 2
+        subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
+        assert subjects["我今年十八岁"] == "qq:u"
+        assert subjects["我喜欢猫"] == "self"

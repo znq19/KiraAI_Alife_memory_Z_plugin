@@ -3758,8 +3758,8 @@ class AlifeMemoryPlugin(BasePlugin):
             *(r["sid"] for r in related_rows),
             *(f["sid"] for f in facts),
         }
-        if self_subject_used:
-            base_ids.add(identity.SELF)
+        # 不把 self 塞进 base_ids（limit=30 时 updated=0 会把真实实体挤出去）；
+        # self 只走 extra_ids / 下面的兜底映射，保证码表有它且不挤人。
         base_names = []
         for n in await self.store.call(
             "entities",
@@ -3776,10 +3776,6 @@ class AlifeMemoryPlugin(BasePlugin):
         # 只补「模型真的会拿来解释短码」的 id：点名实体 + 关系端点。
         # 不补所有事实主体（否则 10 个路人会把码表撑大，反而更费 token）。
         extra_ids = {str(value) for value in subjects if value}
-        if self_subject_used and identity.SELF not in {
-            n["id"] for n in base_names
-        }:
-            extra_ids.add(identity.SELF)
         for fact in facts:
             # 同会话事实的发言人不在行里渲染；只有跨会话行会显示
             # `说话人@会话`，这时才需要补名字，避免无谓撑大码表。
@@ -3811,6 +3807,11 @@ class AlifeMemoryPlugin(BasePlugin):
         name_by_id = {n["id"]: n for n in base_names}
         for item in extra_names:
             name_by_id.setdefault(item["id"], item)
+        if self_subject_used and identity.SELF not in name_by_id:
+            name_by_id[identity.SELF] = {
+                "id": identity.SELF,
+                "name": "助手自己",
+            }
         names = list(name_by_id.values())
         if cfg.session_affinity:
             # Provenance lets the model prefer this session without hiding others.

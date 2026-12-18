@@ -11,7 +11,6 @@ Two independent jobs live here:
 
 from __future__ import annotations
 
-import json
 import re
 
 # ── tags / relations ────────────────────────────────────────────────
@@ -96,6 +95,12 @@ SELF_ALIAS_LIST = (
     "助手自己",
 )
 _SELF_ALIAS_KEYS = {item.casefold().replace(" ", "") for item in SELF_ALIAS_LIST}
+# First-person / explicit self tokens are always the assistant itself; role
+# words (bot/助手/AI/机器人) must not steal a real same-named user entity.
+_SELF_STRONG_KEYS = {
+    item.casefold().replace(" ", "")
+    for item in ("我", "我自己", "自己", "本人", "self", "legacy:self", "助手自己", "机器人自身")
+}
 
 
 def _squash(value):
@@ -105,6 +110,11 @@ def _squash(value):
 def is_self_alias(value):
     key = _squash(value)
     return bool(key) and key in _SELF_ALIAS_KEYS
+
+
+def is_strong_self_alias(value):
+    key = _squash(value)
+    return bool(key) and key in _SELF_STRONG_KEYS
 
 
 # High-precision refusal grammar.  "小明拒绝帮我写作业" (third-person name) and
@@ -196,7 +206,8 @@ def is_ooc_refusal_text(text, assistant_context=False):
         return True
     if assistant_context:
         if (
-            _SHE_REFUSAL.search(value)
+            _EXPLICIT_ASSISTANT_REFUSAL.search(value)
+            or _SHE_REFUSAL.search(value)
             or _DIRECT_SOFT.search(value)
             or _APOLOGY_REFUSAL.search(value)
         ):
@@ -226,7 +237,9 @@ def is_ooc_fact(fact, sources_all_assistant=False):
     content = str(fact.get("content") or "").strip()
     if not content:
         return False
-    is_self = subject == "self" or is_self_alias(subject)
+    # Only canonical self (legacy alias normalised before calls) counts here;
+    # a raw "我" subject with user-only evidence must not be dropped as self.
+    is_self = subject in ("self", "legacy:self")
     if is_self or sources_all_assistant:
         return is_ooc_refusal_text(content, assistant_context=True)
     # Other subject + mixed sources: never auto-drop first-person "我拒绝…"
@@ -246,6 +259,21 @@ def split_ooc_sentences(text):
     if not value.strip():
         return value, []
     parts = re.split(r"(?<=[。！？!?；;\n])", value)
+    if len(parts) == 1 and parts[0].strip():
+        # 没有标点的长摘要：拒绝片段前面若还有真实内容（例如「聊了猫之后助手
+        # 说做不了」），不要整句当成纯失态删掉——留给混合摘要重写去只删片段。
+        part = parts[0]
+        if is_ooc_refusal_text(part, assistant_context=True):
+            m = (
+                _EXPLICIT_ASSISTANT_REFUSAL.search(part)
+                or _ASSISTANT_REFUSAL.search(part)
+                or _SHE_REFUSAL.search(part)
+                or _APOLOGY_REFUSAL.search(part)
+                or _DIRECT_SOFT.search(part)
+                or _REFUSAL_REQUEST.search(part)
+            )
+            if m and m.start() > 0:
+                return value, []
     kept, removed = [], []
     for part in parts:
         if not part.strip():
@@ -272,14 +300,3 @@ def classify_archive_summary(text):
         "clean": clean,
         "removed": removed,
     }
-
-
-def normalize_json_tags(raw):
-    """Best-effort decode for storage JSON columns."""
-    if isinstance(raw, (list, tuple)):
-        return normalize_tags(raw)
-    try:
-        value = json.loads(raw or "[]")
-    except Exception:
-        return []
-    return normalize_tags(value if isinstance(value, list) else [])

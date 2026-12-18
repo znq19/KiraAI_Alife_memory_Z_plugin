@@ -2891,7 +2891,7 @@ class Store:
                 if key:
                     aliases.setdefault(key, set()).add(r["entity_id"])
 
-            def resolve(value, all_bot):
+            def resolve(value, all_bot, allow_self=True):
                 raw = str(value or "").strip()
                 if not raw:
                     return raw
@@ -2901,10 +2901,16 @@ class Store:
                     return raw
                 if raw in entity_ids:
                     return raw
-                if hygiene.is_self_alias(raw):
-                    return identity.SELF
                 key = self._squash_name(raw)
-                matched = aliases.get(key) or set()
+                matched = set(aliases.get(key) or set())
+                if hygiene.is_self_alias(raw):
+                    if allow_self and (
+                        hygiene.is_strong_self_alias(raw)
+                        or not (matched - {identity.SELF})
+                    ):
+                        return identity.SELF
+                    # user-only evidence: do not let self steal 「我」
+                    matched.discard(identity.SELF)
                 if key in extra_names and all_bot and matched <= {identity.SELF}:
                     return identity.SELF
                 if len(matched) == 1:
@@ -2912,6 +2918,7 @@ class Store:
                 return raw
 
             source_roles = {}
+            source_speakers = {}
             facts = [self.row(r) for r in db.execute("SELECT * FROM facts WHERE deleted=0")]
             all_sources = {
                 s for fact in facts for s in (fact.get("sources") or [])
@@ -2920,11 +2927,12 @@ class Store:
             for start in range(0, len(ordered), 500):
                 chunk = ordered[start : start + 500]
                 for r in db.execute(
-                    "SELECT id,role FROM records WHERE id IN (%s)"
+                    "SELECT id,role,speaker_id FROM records WHERE id IN (%s)"
                     % ",".join("?" * len(chunk)),
                     tuple(chunk),
                 ):
                     source_roles[r["id"]] = str(r["role"] or "")
+                    source_speakers[r["id"]] = str(r["speaker_id"] or "")
 
             changed_facts = 0
             changed_relations = 0
@@ -2932,16 +2940,35 @@ class Store:
             sessions = set()
             for fact in facts:
                 sources = fact.get("sources") or []
-                all_bot = bool(sources) and all(
-                    source_roles.get(s) == "assistant" for s in sources
+                roles = [source_roles.get(s) for s in sources]
+                all_bot = bool(sources) and all(role == "assistant" for role in roles)
+                only_user = bool(sources) and all(role == "user" for role in roles)
+                allow_self = not only_user
+                user_speakers = {
+                    source_speakers.get(s) for s in sources if source_speakers.get(s)
+                }
+                fallback_speaker = (
+                    next(iter(user_speakers)) if len(user_speakers) == 1 else ""
                 )
-                new_subject = resolve(fact["subject"], all_bot)
+
+                def resolve_fact_value(value):
+                    resolved = resolve(value, all_bot, allow_self)
+                    if (
+                        not allow_self
+                        and hygiene.is_self_alias(value)
+                        and resolved == str(value or "").strip()
+                        and fallback_speaker
+                    ):
+                        return fallback_speaker
+                    return resolved
+
+                new_subject = resolve_fact_value(fact["subject"])
                 resolved_relations = []
                 for rel in fact.get("relations") or []:
                     if not isinstance(rel, dict):
                         continue
-                    r_subject = resolve(rel.get("subject"), all_bot)
-                    r_object = resolve(rel.get("object"), all_bot)
+                    r_subject = resolve_fact_value(rel.get("subject"))
+                    r_object = resolve_fact_value(rel.get("object"))
                     resolved_relations.append(
                         {
                             "subject": r_subject,
@@ -3044,13 +3071,17 @@ class Store:
         """
         cutoff = time.time() - max(0, int(recheck_seconds or 0))
         with self.connect() as db:
-            facts = [
-                self.row(r)
+            # Cheap prefilter on raw content first; only parse full JSON rows for
+            # the few rows that actually carry a refusal cue.
+            cue_rows = [
+                r
                 for r in db.execute(
                     "SELECT * FROM facts WHERE deleted=0 AND (audited=0 OR audited < ?)",
                     (cutoff,),
                 )
+                if hygiene.looks_like_ooc_cue(r["content"] or "")
             ]
+            facts = [self.row(r) for r in cue_rows]
             source_roles = {}
             all_sources = {s for f in facts for s in (f.get("sources") or [])}
             ordered = list(all_sources)
@@ -3064,8 +3095,6 @@ class Store:
                     source_roles[r["id"]] = str(r["role"] or "")
             out = []
             for fact in facts:
-                if not hygiene.looks_like_ooc_cue(fact.get("content") or ""):
-                    continue
                 sources = fact.get("sources") or []
                 all_bot = bool(sources) and all(
                     source_roles.get(s) == "assistant" for s in sources
@@ -3082,8 +3111,8 @@ class Store:
         out = []
         with self.connect() as db:
             for r in db.execute(
-                "SELECT * FROM records WHERE level>=1 AND permanent=0 AND deleted=0 "
-                "ORDER BY id"
+                "SELECT id,sid,level,summary FROM records "
+                "WHERE level>=1 AND permanent=0 AND deleted=0 ORDER BY id"
             ):
                 verdict = hygiene.classify_archive_summary(r["summary"] or "")
                 if verdict["ooc"] and not verdict["pure"]:
@@ -3165,9 +3194,31 @@ class Store:
         """
         sample_limit = max(0, min(30, int(sample_limit or 8)))
         with self.connect() as db:
-            facts = [self.row(r) for r in db.execute("SELECT * FROM facts WHERE deleted=0")]
+            # Only rows with a refusal cue are parsed further (avoids JSON work for
+            # the whole library on every maintenance click).
+            cue_facts = []
+            for r in db.execute(
+                "SELECT id,sid,subject,category,content,sources FROM facts WHERE deleted=0"
+            ):
+                content = r["content"] or ""
+                if not hygiene.looks_like_ooc_cue(content):
+                    continue
+                try:
+                    sources = json.loads(r["sources"] or "[]")
+                except Exception:
+                    sources = []
+                cue_facts.append(
+                    {
+                        "id": r["id"],
+                        "sid": r["sid"],
+                        "subject": r["subject"],
+                        "category": r["category"],
+                        "content": content,
+                        "sources": sources if isinstance(sources, list) else [],
+                    }
+                )
             source_roles = {}
-            all_sources = {s for f in facts for s in (f.get("sources") or [])}
+            all_sources = {s for f in cue_facts for s in (f.get("sources") or [])}
             ordered = list(all_sources)
             for start in range(0, len(ordered), 500):
                 chunk = ordered[start : start + 500]
@@ -3179,10 +3230,7 @@ class Store:
                     source_roles[r["id"]] = str(r["role"] or "")
 
             tier_a, tier_b = [], []
-            for fact in facts:
-                content = str(fact.get("content") or "")
-                if not hygiene.looks_like_ooc_cue(content):
-                    continue
+            for fact in cue_facts:
                 sources = fact.get("sources") or []
                 all_bot = bool(sources) and all(
                     source_roles.get(s) == "assistant" for s in sources
@@ -3192,16 +3240,16 @@ class Store:
                 else:
                     tier_b.append(fact)
 
-            archives = []
             pure_archives, mixed_archives = [], []
             for r in db.execute(
-                "SELECT * FROM records WHERE level>=1 AND permanent=0 AND deleted=0"
+                "SELECT id,sid,summary FROM records "
+                "WHERE level>=1 AND permanent=0 AND deleted=0"
             ):
-                row = dict(r)
-                verdict = hygiene.classify_archive_summary(row.get("summary") or "")
+                summary = str(r["summary"] or "")
+                verdict = hygiene.classify_archive_summary(summary)
                 if not verdict["ooc"]:
                     continue
-                archives.append(row)
+                row = {"id": r["id"], "sid": r["sid"], "summary": summary}
                 if verdict["pure"]:
                     pure_archives.append({**row, "_clean": verdict["clean"]})
                 else:
