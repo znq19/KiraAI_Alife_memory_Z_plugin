@@ -15,8 +15,8 @@ mod = importlib.import_module("alife_cfgv9.config_migrate")
 contracts = importlib.import_module("alife_cfgv9.contracts")
 
 
-def test_current_version_is_nine():
-    assert mod.CURRENT_VERSION == 9
+def test_current_version_is_at_least_nine():
+    assert mod.CURRENT_VERSION >= 9
 
 
 def test_old_defaults_are_migrated_once():
@@ -27,7 +27,7 @@ def test_old_defaults_are_migrated_once():
     assert changed == ["permanent_cap", "permanent_budget_chars"]
     assert out["alife"]["permanent_cap"] == 30
     assert out["alife"]["permanent_budget_chars"] == 5000
-    assert out["alife_meta"]["config_version"] == 9
+    assert out["alife_meta"]["config_version"] == mod.CURRENT_VERSION
 
 
 def test_custom_values_are_never_touched():

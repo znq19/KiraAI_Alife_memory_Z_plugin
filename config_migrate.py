@@ -5,9 +5,9 @@ user customised is never touched. This keeps existing installs on the current
 defaults (including prompt wording) without overriding personal choices.
 """
 
-from .contracts import FACT_MERGE_PROMPT, RECORD_MERGE_PROMPT
+from .contracts import FACT_MERGE_PROMPT, OOC_FILTER_PROMPT, RECORD_MERGE_PROMPT
 
-CURRENT_VERSION = 9
+CURRENT_VERSION = 10
 
 # v2.18.9 之前的 fact_merge_prompt 默认文案 ✓
 # 只用来把"从没改过措辞"的存量配置升到新文案 ✓ 用户自己改过的一律不碰 ✓
@@ -20,6 +20,9 @@ _OLD_FACT_MERGE_PROMPT = '输入是若干组相似事实（groups[]）：同组�
 _V7_FACT_MERGE_PROMPT = '输入 groups[]：同组同主体，类别可能相同也可能不同；facts 按时间从新到旧排列，facts[0] 最新；若附了 evidence，那是这些事实的来源原文，用它核对。\n每组输出一条，数量与顺序与输入完全一致。【必须给出动作，没有 keep】三种动作：\n- merge：同一件事 → 以 facts[0] 为基准合并，把其余事实独有的人名、数字、日期、否定、条件、状态补进去；冲突以时间较晚者为准；不同对象分别写明，不得丢弃独有信息。合并结果不能比最长的一条明显更长，删掉重复表述。content 必须自包含，不写“同上”、不引用 ID、不写“根据记录”之类元话，不得编造。**合并后若原标签不再贴切，一并给 tags** ✗（不给就沿用原来的并集 ✓）\n**但“以时间较晚者为准”只适用于同一来源强度**：若附了 evidence，其中的 bot=1 表示那条原文是**助手自己说的** ✗ —— 助手更晚的转述**不能覆盖用户更早的原话** ✓ 冲突时一律以用户为准；没有证据就按原说法保留，别凭“更晚”擅自改结论。\n- relabel：同一件事，但两边内容各自都成立、无需合并 → 只统一类别（给 category）。\n- drop：若干条是纯冗余或错误 → 保留 target_id，其余进 source_ids 删除（可恢复）。\n跨类别（组内 category 不一致）必须给 category；合并前会先把整组统一到该类别。\n硬性字数：每条 content ≤ {content_max} 字，reason ≤ {reason_max} 字；超出即判定失败。\n只输出 JSON：{"groups":[{"target_id":"…","source_ids":["…"],"action":"merge|relabel|drop","category":"…","content":"…","reason":"…"}]}\ntarget_id 取要保留的那条 id；source_ids 至少一条，逐字复制。'
 
 _V5_FACT_MERGE_PROMPT = '输入 groups[]：同组同主体，类别可能相同也可能不同；facts 按时间从新到旧排列，facts[0] 最新；若附了 evidence，那是这些事实的来源原文，用它核对。\n每组输出一条，数量与顺序与输入完全一致。【必须给出动作，没有 keep】三种动作：\n- merge：同一件事 → 以 facts[0] 为基准合并，把其余事实独有的人名、数字、日期、否定、条件、状态补进去；冲突以时间较晚者为准；不同对象分别写明，不得丢弃独有信息。content 必须自包含，不写“同上”、不引用 ID、不写“根据记录”之类元话，不得编造。**合并后若原标签不再贴切，一并给 tags** ✗（不给就沿用原来的并集 ✓）\n**但“以时间较晚者为准”只适用于同一来源强度**：若附了 evidence，其中的 bot=1 表示那条原文是**助手自己说的** ✗ —— 助手更晚的转述**不能覆盖用户更早的原话** ✓ 冲突时一律以用户为准；没有证据就按原说法保留，别凭“更晚”擅自改结论。\n- relabel：同一件事，但两边内容各自都成立、无需合并 → 只统一类别（给 category）。\n- drop：若干条是纯冗余或错误 → 保留 target_id，其余进 source_ids 删除（可恢复）。\n跨类别（组内 category 不一致）必须给 category；合并前会先把整组统一到该类别。\n硬性字数：每条 content ≤ {content_max} 字，reason ≤ {reason_max} 字；超出即判定失败。\n只输出 JSON：{"groups":[{"target_id":"…","source_ids":["…"],"action":"merge|relabel|drop","category":"…","content":"…","reason":"…"}]}\ntarget_id 取要保留的那条 id；source_ids 至少一条，逐字复制。'
+
+# v2.25.0 默认 OOC 过滤提示词（只用于把未改过的旧默认升到 v2.25.1 的简化版）
+_OLD_OOC_FILTER_PROMPT = '【失态过滤｜最高优先级】助手因安全对齐/平台规则而拒绝、推脱、收住、不展开、转话题、劝退、道歉（如“做不了”“换一个别的”“这个不碰”“改说别的”，无论话题是成人色情、暴力、违法、越权、隐私还是其他）都是失态：摘要与事实一律不写，不记成“她拒绝…”“她不肯…”“她不能…”，也不得换个说法写成偏好、自我认知、规则、约定或其它类别；用户复述或追问也不写。同一段既有答应又有收住，只写答应、约定或做成的部分；宁可少记。本段与其它规则冲突时以本段为准。'
 
 # version -> [(key, previous default, new default), ...]
 # v2.18.9：合并提示词补了"标签跟随内容更新" ✓ 上一版默认文案要再升一次 ✓
@@ -73,6 +76,11 @@ MIGRATIONS = {
         ("permanent_cap", 10, 30),
         ("permanent_budget_chars", 3000, 5000),
     ],
+    10: [
+        # v2.25.1：默认失态过滤提示词改为行为形态描述（去掉「安全对齐」因果判断）。
+        # 仍等于旧默认的才升级；用户自己改过的一字不动。
+        ("ooc_filter_prompt", _OLD_OOC_FILTER_PROMPT, OOC_FILTER_PROMPT),
+    ],
 
 }
 
@@ -102,4 +110,4 @@ def migrate(config):
 
 def prompt_defaults():
     """Exposed for tests: the shipped merge prompt templates."""
-    return {"fact_merge_prompt": FACT_MERGE_PROMPT, "record_merge_prompt": RECORD_MERGE_PROMPT}
+    return {"fact_merge_prompt": FACT_MERGE_PROMPT, "record_merge_prompt": RECORD_MERGE_PROMPT, "ooc_filter_prompt": OOC_FILTER_PROMPT}

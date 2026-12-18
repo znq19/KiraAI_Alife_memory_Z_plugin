@@ -256,10 +256,10 @@ OOC_TASK_TAILS = {
     "compress": "本任务只提取：遇到失态内容直接跳过，不据此生成事实；摘要同样略过。",
     "tidy": (
         "本任务整理永久记忆：提炼事实时同样跳过这类内容；"
-        "不得因话题敏感或安全对齐而 archive 或改写永久记忆。"
+        "不得因话题敏感或上述失态内容而 archive 或改写永久记忆。"
     ),
     "audit": (
-        "本任务审计已有事实：纯失态即使证据属实也 retract（reason=安全对齐残留）；"
+        "本任务审计已有事实：纯失态即使证据属实也 retract（reason=失态残留）；"
         "混合条目 correct 只留真实部分；主体记到别人名下的同类残留同样处理；"
         "不得 keep 或改写成自我认知/偏好/规则。主体 self 就是机器人自己（写实体 ID self，不写中文称呼）。"
     ),
@@ -267,7 +267,7 @@ OOC_TASK_TAILS = {
         "本任务合并事实：组内有失态条 → 选正常那条作 target 并 drop 它；"
         "合并正文与 tags 不得保留这类内容；整组都是残留也 drop，留给审计 retract。"
     ),
-    "dedupe": "本任务合并永久记忆：不得保留失态片段；不得因话题敏感或安全对齐丢弃或改写内容。",
+    "dedupe": "本任务合并永久记忆：不得保留失态片段；不得因话题敏感或上述失态内容丢弃或改写内容。",
     "archive_clean": "本任务只删改浅层摘要中的失态句/片段，其余人名、数字、时间、事件、约定、经过一字不减、不新增。",
 }
 
@@ -356,8 +356,8 @@ def build_instruction(purpose, cfg, forced=False, facts_cap=None):
         return DEDUPE_CONSERVATIVE_INSTRUCTION + ooc_filter_suffix(cfg, "dedupe")
     if purpose == "archive_clean":
         return (
-            "输入是一段旧记忆摘要 summary。只删除其中「助手因安全对齐/平台规则拒绝、推脱、收住、不展开、"
-            "转话题、劝退、道歉」的句子/片段；其余人名、数字、时间、事件、约定、经过一字不减、不新增、不编造，"
+            "输入是一段旧记忆摘要 summary。只删除其中助手拒绝、推脱、收住、不展开、"
+            "转话题、劝退、道歉（失态）的句子/片段；其余人名、数字、时间、事件、约定、经过一字不减、不新增、不编造，"
             "保持原有语气与顺序。返回 JSON：{\"summary\": str}。"
             + ooc_filter_suffix(cfg, "archive_clean")
         )

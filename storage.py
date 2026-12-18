@@ -3320,7 +3320,7 @@ class Store:
                     (
                         live["id"],
                         dump(live),
-                        "失态过滤：安全对齐残留（清理）",
+                        "失态过滤：失态残留（清理）",
                         time.time(),
                     ),
                 )
