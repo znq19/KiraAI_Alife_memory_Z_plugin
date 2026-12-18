@@ -1180,26 +1180,16 @@ class Engine:
         key = squeeze(value)
         matched_alias = set((aliases or {}).get(key) or set())
         if hygiene.is_self_alias(value):
-            if allow_self:
-                # Strong first-person tokens always mean self.  Role words are
-                # self for all-assistant evidence (prefer_self), otherwise only
-                # when no real (non-self) entity owns that name (same-name safety).
-                if (
-                    prefer_self
-                    or hygiene.is_strong_self_alias(value)
-                    or not (matched_alias - {identity.SELF})
-                ):
-                    return identity.SELF
-            else:
-                # User-only evidence: 「我」 is normally the user speaker, while
-                # assistant-reference words (助手自己/self/助手/bot…) are about
-                # the assistant (unless a real same-named user owns role words).
-                if not hygiene.is_first_person_alias(value) and (
-                    hygiene.is_strong_self_alias(value)
-                    or not (matched_alias - {identity.SELF})
-                ):
-                    return identity.SELF
-                matched_alias.discard(identity.SELF)
+            real_matched = matched_alias - {identity.SELF}
+            # A real same-named entity always wins unless the evidence is
+            # all-assistant (the assistant speaking about itself).
+            if prefer_self:
+                return identity.SELF
+            if not real_matched and (
+                allow_self or not hygiene.is_first_person_alias(value)
+            ):
+                return identity.SELF
+            matched_alias.discard(identity.SELF)
         if aliases:
             matched = matched_alias
             if len(matched) == 1:
@@ -1845,16 +1835,23 @@ class Engine:
                     "start": full_time(min(r["start"] for r in candidates)),
                     "end": full_time(max(r["end"] for r in candidates)),
                 },
-                # 名字只在顶层给一次（ID → 名字），记录里只用 ID：省 token 且不丢信息
+                # 名字只在顶层给一次（ID → 名字），记录里只用 ID：省 token 且不丢信息；
+                # 同名（含用户叫「助手自己」）时按统一规则加 (ID) 后缀，防归错。
                 "names": {
-                    **{
-                        user: self.self_label(user, names[user])
-                        for user in sorted(
-                            {u for r in candidates for u in (r["users"] or [])}
-                        )
-                        if names.get(user)
-                    },
-                    identity.SELF: "助手自己",
+                    item["id"]: item["name"]
+                    for item in identity.unique_names([
+                        *(
+                            {
+                                "id": user,
+                                "name": self.self_label(user, names[user]),
+                            }
+                            for user in sorted(
+                                {u for r in candidates for u in (r["users"] or [])}
+                            )
+                            if names.get(user)
+                        ),
+                        {"id": identity.SELF, "name": "助手自己"},
+                    ])
                 },
                 "records": compress_records(candidates, aliases, names, keep),
                 "context": [],

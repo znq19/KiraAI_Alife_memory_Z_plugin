@@ -656,3 +656,24 @@ class TestLLMDisplayLabels(Base):
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["一号小明"] == "qq:1"
         assert subjects["二号小明"] == "qq:2"
+
+
+class TestAllSelfAliasSameNameSafety(Base):
+    def test_every_self_alias_respects_same_named_user(self):
+        eng = e.Engine(self.store, lambda: c.Settings(), lambda *a: None, None, None)
+        names = {"qq:1": "助手自己", "qq:2": "机器人自身"}
+        aliases = {"助手自己": {"qq:1"}, "机器人自身": {"qq:2"}}
+        assert eng.resolve_subject_value("助手自己", names, aliases) == "qq:1"
+        assert eng.resolve_subject_value("机器人自身", names, aliases) == "qq:2"
+        assert eng.resolve_subject_value(
+            "助手自己", names, aliases, allow_self=False
+        ) == "qq:1"
+        # 全助手来源时助理说「助手自己」归 self
+        assert eng.resolve_subject_value(
+            "助手自己", names, aliases, prefer_self=True
+        ) == "self"
+        # 无同名用户时仍归 self
+        assert eng.resolve_subject_value("助手自己", {"qq:9": "小明"}, {}) == "self"
+        # 消歧后缀始终按后缀归实体
+        assert eng.resolve_subject_value("助手自己(self)", names, aliases) == "self"
+        assert eng.resolve_subject_value("助手自己(qq:1)", names, aliases) == "qq:1"

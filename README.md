@@ -485,7 +485,7 @@ L0（原始消息层）只增不减（软删 + 冷层，从不真删 ✓），�
 - **LLM 显示层同名消歧**：主 LLM 可见的 names 表/相关人物/GetProfile/名字工具/画像/tidy who 都走统一 `identity.llm_names`——self 用保留标签「你（自己）」，非 self 若冒用该标签或同名字段撞名则自动显示成 `名字(实体ID)`；与保留标签/主名冲突的别名从 LLM 显示层过滤（DB/UI 原样）；解析器/审计支持 `名字(实体ID)` 与「你（自己）(实体ID)」写法。tidy `who` 不再被重名 dict key 覆盖。
 - **标签/关系限量**：新增 `hygiene.normalize_tags`（≤12 个、≤40 字、保序去重）与 `normalize_relations`（≤20）；`_add_fact` / `merge_facts` / `audit` / `edit` / 迁移全部走它；`AuditAction.tags` / `FactMergeGroup.tags` 契约收紧为 `list[Short]`+12；审计与合并 payload 带现有 tags（不再盲改）。实测 14 标签导致 WebUI 编辑 422 的坑关闭。
 - **失态存量清理**：维护面板新增「扫描失态记忆 / 清理失态记忆 / 审计模型复核灰区 / 重写混合摘要」；零模型扫描事实（确定性 tier A / 灰区 tier B 预览；不看 category，覆盖误记到其他用户/偏好）+ L1+ 摘要（纯失态软删 / 混合预览）；清理只软删进回收站并写版本快照，可还原；灰区可按 20 条/批复用审计模型复核（keep/correct/merge/retract 走原契约与版本，24h 内不重复复核）；混合摘要可先预览再让压缩模型只删失态句重写（版本可恢复、同步父存档 content 快照）；永久记忆不扫描不处理。tidy/dedupe 提示词另加「不得因话题敏感/安全对齐归档或改写永久记忆」。
-- 新增 `hygiene.py` 与 `tests/test_hygiene_225.py`（32 项）；同步 schema/help/前端标签与维护按钮；版本 2.25.0。
+- 新增 `hygiene.py` 与 `tests/test_hygiene_225.py`（33 项）；同步 schema/help/前端标签与维护按钮；版本 2.25.0。
 
 ### v2.24.0 —— 永久记忆锁定（防止自动整理误移出） ✓
 

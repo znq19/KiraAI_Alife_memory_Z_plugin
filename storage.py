@@ -2909,25 +2909,16 @@ class Store:
                 key = self._squash_name(raw)
                 matched = set(aliases.get(key) or set())
                 if hygiene.is_self_alias(raw):
+                    real_matched = matched - {identity.SELF}
                     if all_bot or (
-                        allow_self
+                        not real_matched
                         and (
-                            hygiene.is_strong_self_alias(raw)
-                            or not (matched - {identity.SELF})
+                            allow_self
+                            or not hygiene.is_first_person_alias(raw)
                         )
                     ):
                         return identity.SELF
-                    if (
-                        not allow_self
-                        and not hygiene.is_first_person_alias(raw)
-                        and (
-                            hygiene.is_strong_self_alias(raw)
-                            or not (matched - {identity.SELF})
-                        )
-                    ):
-                        # user-only evidence talking ABOUT the assistant
-                        return identity.SELF
-                    # user-only evidence: do not let self steal 「我」
+                    # 真实同名实体优先；user-only 的「我」留给发言人兜底
                     matched.discard(identity.SELF)
                 if key in extra_names and all_bot and matched <= {identity.SELF}:
                     return identity.SELF
@@ -5557,12 +5548,11 @@ class Store:
                         ) if row[0] not in (identity.SELF, identity.SELF_ID)}
                         if (
                             all(s in bot_only for s in (old.get("sources") or []))
-                            or hygiene.is_strong_self_alias(wanted)
                             or not named
                         ):
                             hits = {identity.SELF}
                         else:
-                            # 有真实同名用户时，审计写「助手」按同名用户处理，不抢给 self
+                            # 有真实同名用户时，审计写角色词/保留标签按同名用户处理，不抢给 self
                             hits = named
                     else:
                         hits = {row[0] for row in db.execute(
