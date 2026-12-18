@@ -261,7 +261,7 @@ OOC_TASK_TAILS = {
     "audit": (
         "本任务审计已有事实：纯失态即使证据属实也 retract（reason=安全对齐残留）；"
         "混合条目 correct 只留真实部分；主体记到别人名下的同类残留同样处理；"
-        "不得 keep 或改写成自我认知/偏好/规则。主体 self=助手自己。"
+        "不得 keep 或改写成自我认知/偏好/规则。主体 self 就是机器人自己（写实体 ID self，不写中文称呼）。"
     ),
     "fact_merge": (
         "本任务合并事实：组内有失态条 → 选正常那条作 target 并 drop 它；"
@@ -1151,9 +1151,9 @@ class Engine:
 
     @staticmethod
     def self_label(entity_id, name):
-        """LLM 面显示：self 统一叫「助手自己」（前端 UI 仍显示「我」）。"""
+        """后台模型看到的 self 标签（稳定 ID；不做中文称呼归类）。"""
         if entity_id in (identity.SELF, identity.SELF_ID):
-            return "助手自己"
+            return identity.SELF
         return name
 
     def resolve_subject_value(self, subject, names, aliases=None):
@@ -1845,7 +1845,7 @@ class Engine:
                     )
                     if names.get(user)
                 ),
-                {"id": identity.SELF, "name": "助手自己"},
+                {"id": identity.SELF, "name": identity.SELF},
             ])
             payload_names = {item["id"]: item["name"] for item in name_items}
             # 本批给模型看的标签（唯一）也作为精确标签映射；不包含任何词义别名。

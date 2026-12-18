@@ -608,7 +608,7 @@ class Store:
             db.execute(
                 "INSERT OR IGNORE INTO entities(id,kind,name,updated) SELECT DISTINCT subject,'user','',0 FROM facts WHERE subject LIKE 'legacy:%'"
             )
-            # v2.25.0：机器人自己的稳定主体（UI 显示「我」，LLM 面显示「助手自己」）
+            # v2.25.0：机器人自己的稳定主体（UI 显示「我」，后台模型用稳定 ID self）
             db.execute(
                 "INSERT OR IGNORE INTO entities(id,kind,name,updated) VALUES (?,?,?,?)",
                 (identity.SELF, "self", "我", 0),

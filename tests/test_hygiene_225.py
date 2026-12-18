@@ -165,7 +165,7 @@ class TestPrompt:
     def test_audit_tail_overrides_keep_rule(self):
         text = e.build_instruction("audit", c.Settings())
         assert "即使证据属实也 retract" in text
-        assert "主体 self=助手自己" in text
+        assert "主体 self 就是机器人自己" in text
 
 
 class TestIdentity(Base):
