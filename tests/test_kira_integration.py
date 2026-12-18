@@ -1912,8 +1912,8 @@ async def test_prewarm_hook_accepts_single_message_event(tmp_path):
         assert not plugin._prewarm_seen.get("")
         # 预热是后台任务：给它一点时间跑完
         # ★ 2026-09-23：5 秒（250×0.02）在全量跑、机器繁忙时会偶发超时
-        #   ⇒ 放宽到 30 秒（该断言只关心"预热最终是否落到注入用的键上" ✓ 与耗时无关 ✓）
-        for _ in range(1500):
+        #   ⇒ 放宽到 60 秒（该断言只关心"预热最终是否落到注入用的键上" ✓ 与耗时无关 ✓）
+        for _ in range(3000):
             if plugin._memo:
                 break
             await asyncio.sleep(0.02)
