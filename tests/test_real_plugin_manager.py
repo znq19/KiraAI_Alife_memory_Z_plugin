@@ -61,8 +61,29 @@ def _ctx_kwargs():
     kwargs = {}
     for name in names:
         if name in ("tool_mgr", "tool_manager"):
+            class _ToolSet:
+                """框架 3.5.2+ 的组件绑定会读取 tool_set.add/get。"""
+                def __init__(self):
+                    self._tools = {}
+
+                def add(self, tool):
+                    self._tools[getattr(tool, "name", str(tool))] = tool
+
+                def get(self, key, default=None):
+                    return self._tools.get(key, default)
+
+                def __contains__(self, key):
+                    return key in self._tools
+
+                def values(self):
+                    return self._tools.values()
+
+                def items(self):
+                    return self._tools.items()
+
             kwargs[name] = types.SimpleNamespace(register_tool=lambda *a, **k: True,
-                                                 get_tools=lambda *a, **k: [])
+                                                 get_tools=lambda *a, **k: [],
+                                                 tool_set=_ToolSet())
         elif name == "provider_mgr":
             kwargs[name] = types.SimpleNamespace(get_model_info=lambda m: None, list_models=lambda: [])
         elif name == "persona_mgr":
