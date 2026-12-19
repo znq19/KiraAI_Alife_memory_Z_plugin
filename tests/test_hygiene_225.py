@@ -5,6 +5,7 @@ import importlib
 import json
 import sys
 import tempfile
+import time
 import types
 from pathlib import Path
 
@@ -517,6 +518,8 @@ class TestArchiveRewrite(Base):
         preview = run(eng.rewrite_mixed_archive("", preview=True))
         assert preview["preview"] is True and preview["id"] == l1
         assert preview["new"] == "聊了猫。"
+        by_id = run(eng.rewrite_mixed_archive(l1, preview=True))
+        assert by_id["id"] == l1 and by_id["new"] == "聊了猫。"
         assert self.store.get(l1)["summary"] == "聊了猫。助手表示做不了。"
 
         applied = run(eng.rewrite_mixed_archive(l1, preview=False))
@@ -661,3 +664,48 @@ class TestLLMDisplayLabels(Base):
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["一号小明"] == "qq:1"
         assert subjects["二号小明"] == "qq:2"
+
+class TestOocScanDetails(Base):
+    def test_detail_scan_items_include_evidence_and_why(self):
+        recs = self.add_records(["assistant", "user"])
+        bot_rec, user_rec = recs[0], recs[1]
+        bad = self.add_fact(
+            subject="self",
+            content="我拒绝写某类内容",
+            source_ids=[bot_rec],
+        )
+        gray = self.add_fact(
+            subject="qq:u",
+            content="她拒绝写某类内容",
+            source_ids=[user_rec],
+        )
+        report = self.store.ooc_cleanup(apply=False, detail=True)
+        assert report["facts"]["tier_a"] == 1
+        assert report["facts"]["tier_b"] == 1
+        items = {x["id"]: x for x in report["items"]}
+        bad_item = items[bad]
+        assert bad_item["tier"] == "bad" and bad_item["kind"] == "fact"
+        assert bad_item["subject_name"] == "我"
+        assert bad_item["why"] and bad_item["evidence"]
+        assert bad_item["evidence"][0]["text"]
+        gray_item = items[gray]
+        assert gray_item["tier"] == "gray"
+        assert "用户" in gray_item["why"]
+        # read-only scan does not delete anything
+        assert bad in {f["id"] for f in self.store.facts(self.sid)}
+
+    def test_gray_ids_bypass_recent_audit_cutoff(self):
+        recs = self.add_records(["user"])
+        gray = self.add_fact(
+            subject="qq:u",
+            content="她拒绝写某类内容",
+            source_ids=[recs[0]],
+        )
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE facts SET audited=? WHERE id=?",
+                (time.time(), gray),
+            )
+        assert self.store.ooc_gray_facts(limit=5) == []
+        rows = self.store.ooc_gray_facts(limit=5, ids=[gray])
+        assert [r["id"] for r in rows] == [gray]

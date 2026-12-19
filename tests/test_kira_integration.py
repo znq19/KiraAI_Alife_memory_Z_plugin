@@ -2289,3 +2289,65 @@ def recall_view(raw):
                     k, _eq, v = pair.partition("=")
                     out["who"][k] = v
     return out
+
+
+@pytest.mark.asyncio
+async def test_ooc_scan_and_per_id_review_api(tmp_path):
+    ctx = types.SimpleNamespace(
+        get_plugin_data_dir=lambda: tmp_path,
+        plugin_mgr=types.SimpleNamespace(plugin_configs={}),
+    )
+    plugin = module.AlifeMemoryPlugin(
+        ctx, {"alife": {"probability": 0.0, "audit_enabled": False}}
+    )
+    await plugin.initialize()
+    try:
+        sid = "qq:gm:1"
+        plugin.store.capture(
+            sid,
+            "turn",
+            [
+                {"role": "assistant", "content": "我拒绝写", "time": 1.0,
+                 "users": ["qq:u"], "speaker_id": "bot"},
+                {"role": "user", "content": "她拒绝写", "time": 2.0,
+                 "users": ["qq:u"], "speaker": "小明", "speaker_id": "qq:u"},
+            ],
+        )
+        recs = [r["id"] for r in plugin.store.active(sid)]
+        bot_rec, user_rec = recs[0], recs[1]
+        plugin.store.add_facts(sid, [
+            {"category": "fact", "subject": "self", "content": "我拒绝写某类内容",
+             "reason": "r", "scenario": "s", "tags": [], "relations": [],
+             "source_ids": [bot_rec], "importance": 5},
+            {"category": "fact", "subject": "qq:u", "content": "她拒绝写某类内容",
+             "reason": "r", "scenario": "s", "tags": [], "relations": [],
+             "source_ids": [user_rec], "importance": 5},
+        ])
+        report = await plugin.api_ooc_scan()
+        assert report["facts"]["tier_a"] == 1 and report["facts"]["tier_b"] == 1
+        items = {x["content"]: x for x in report["items"]}
+        assert items["我拒绝写某类内容"]["tier"] == "bad"
+        assert items["我拒绝写某类内容"]["subject_name"] == "我"
+        assert items["她拒绝写某类内容"]["tier"] == "gray"
+        assert items["我拒绝写某类内容"]["evidence"]
+
+        seen = []
+
+        async def fake_audit(sid_arg, candidates=None):
+            seen.append([row["id"] for row in (candidates or [])])
+            return {"scanned": len(candidates or []), "retract": 1}
+
+        plugin.engine.audit = fake_audit
+
+        class Req:
+            async def body(self):
+                return json.dumps(
+                    {"ids": [items["她拒绝写某类内容"]["id"]]}
+                ).encode()
+
+        reviewed = await plugin.api_ooc_review(Req())
+        assert reviewed["ok"] is True
+        assert reviewed["results"][0]["id"] == items["她拒绝写某类内容"]["id"]
+        assert len(seen) == 1 and len(seen[0]) == 1
+    finally:
+        await plugin.terminate()

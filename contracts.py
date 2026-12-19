@@ -350,6 +350,12 @@ class OocCleanup(Strict):
     apply: bool = False
 
 
+class OocReview(Strict):
+    """维护面板：灰区事实审计复核；ids 为空=按批处理全部灰区。"""
+
+    ids: list[Short] = Field(default_factory=list, max_length=50)
+
+
 class ArchiveCleanup(Strict):
     """维护面板：预览/应用混合摘要重写（只删失态句，其余信息保留）。"""
 
