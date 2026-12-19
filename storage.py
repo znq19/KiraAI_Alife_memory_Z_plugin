@@ -1711,7 +1711,11 @@ class Store:
         kind = str(kind or "")
         if kind not in ("user", "session"):
             raise ValueError("invalid identity group kind")
-        ids = [str(x).strip() for x in entity_ids if str(x or "").strip()]
+        ids = [
+            self.resolve_alias(str(x).strip())
+            for x in entity_ids
+            if str(x or "").strip()
+        ]
         ids = list(dict.fromkeys(ids))
         if len(ids) < 2:
             raise ValueError("need at least two entities")
@@ -4065,6 +4069,10 @@ class Store:
             raise ValueError("target format invalid")
         if (kind == "user" and session) or (kind == "session" and session != "gm"):
             raise ValueError("target format invalid")
+        source_id = self.resolve_alias(source_id)
+        target_id = self.resolve_alias(target_id)
+        if source_id == target_id:
+            raise ValueError("invalid source or target")
         with self.connect() as db:
             src = db.execute("SELECT * FROM entities WHERE id=?", (source_id,)).fetchone()
             if not src:
@@ -4073,6 +4081,14 @@ class Store:
                 raise ValueError("source is not a user")
             if kind == "session" and src["kind"] != "session":
                 raise ValueError("source is not a session")
+            source_sid = self._dm_sid_for_user(source_id) if kind == "user" else source_id
+            target_sid = self._dm_sid_for_user(target_id) if kind == "user" else target_id
+            for guarded in {x for x in (source_id, source_sid, target_id, target_sid) if x}:
+                if db.execute(
+                    "SELECT 1 FROM identity_group_members WHERE entity_id=?",
+                    (guarded,),
+                ).fetchone():
+                    raise ValueError("账号或会话在关联组中，请先解除关联再迁移")
             target_exists = db.execute(
                 "SELECT 1 FROM entities WHERE id=?", (target_id,)
             ).fetchone()
