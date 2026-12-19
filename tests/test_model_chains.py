@@ -316,3 +316,29 @@ def test_opaque_label_keeps_normal_names_and_hides_ids():
     assert label("6060c2645eac57b0a2b23fec1a0c1b85", "未命名模型") == "未命名模型"
     assert label("13e2edf3-85f9-4a2b-8c1d-1234567890ab", "未命名模型") == "未命名模型"
     assert label("", "占位") == "占位"
+
+def test_single_read_error_is_retryable_connection_error():
+    """底层 httpx.ReadError 不能穿透成不可重试的裸异常（审计任务曾显示 ReadError 失败）。"""
+    import httpx
+    stub = _Stub({"p1:a": _Client("a", fail=httpx.ReadError(""))})
+    with pytest.raises(ConnectionError) as caught:
+        _call(stub, "p1:a")
+    assert "ReadError" in str(caught.value)
+
+
+def test_chain_read_errors_end_as_connection_error():
+    import httpx
+    stub = _Stub({
+        "p1:a": _Client("a", fail=httpx.ReadError("")),
+        "p2:b": _Client("b", fail=httpx.ReadError("")),
+    })
+    with pytest.raises(ConnectionError) as caught:
+        _call(stub, ["p1:a", "p2:b"])
+    assert "ReadError" in str(caught.value)
+
+
+def test_failure_detail_explains_connection_interrupt():
+    import httpx
+    eng = importlib.import_module("alife_chains.engine")
+    detail = eng.failure_detail(ConnectionError("模型连接中断（ReadError）"))
+    assert "模型连接中断" in detail and "ReadError" in detail

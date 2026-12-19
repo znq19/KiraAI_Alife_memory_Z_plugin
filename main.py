@@ -29,6 +29,40 @@ from core.utils.path_utils import get_config_path, get_data_path
 _PRIORITY_MEDIUM = getattr(Priority, "MEDIUM", Priority.LOW)
 from core.logging_manager import get_logger
 
+
+def _transient_model_error(exc):
+    """把底层网络读取/连接异常归一成可重试的 TimeoutError / ConnectionError。
+
+    OpenAI SDK 通常包装成 APIConnectionError，但部分 provider / httpx 传输会直接
+    抛出 httpx.ReadError（响应体读到一半连接被重置，str 为空）。以前单模型路径
+    只认 APITimeoutError/APIConnectionError ⇒ ReadError 直接穿透 ⇒ 审计任务失败且
+    显示裸 "ReadError"。这里统一识别，交给 structured() 的 model_retries 重试。
+    """
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return TimeoutError(str(exc) or "模型响应超时")
+    if isinstance(exc, ConnectionError):
+        return ConnectionError(str(exc) or "模型连接中断")
+    try:
+        import httpx  # openai 的依赖；缺失时退回按类名识别
+        if isinstance(exc, httpx.TimeoutException):
+            return TimeoutError(str(exc) or "模型响应超时")
+        if isinstance(exc, httpx.TransportError):
+            return ConnectionError("模型连接中断（%s）" % type(exc).__name__)
+    except Exception:
+        pass
+    name = type(exc).__name__
+    module = type(exc).__module__ or ""
+    if name in {
+        "ReadTimeout", "WriteTimeout", "ConnectTimeout", "PoolTimeout",
+    } and any(part in module for part in ("httpx", "httpcore", "openai")):
+        return TimeoutError("模型响应超时（%s）" % name)
+    if name in {
+        "ReadError", "WriteError", "ConnectError", "RemoteProtocolError",
+        "NetworkError", "TransportError",
+    } and any(part in module for part in ("httpx", "httpcore", "aiohttp", "openai")):
+        return ConnectionError("模型连接中断（%s）" % name)
+    return None
+
 from .logfmt import provider_log_brief
 from .contracts import (
     HIDDEN_SETTINGS,
@@ -1893,6 +1927,11 @@ class AlifeMemoryPlugin(BasePlugin):
                 raise TimeoutError() from None
             except APIConnectionError:
                 raise ConnectionError() from None
+            except Exception as exc:
+                normalized = _transient_model_error(exc)
+                if normalized is not None:
+                    raise normalized from exc
+                raise
             if response.tool_calls:
                 raise ValueError("unexpected_tool_call")
             return response.text_response
@@ -1928,8 +1967,9 @@ class AlifeMemoryPlugin(BasePlugin):
                 last_exc = ConnectionError()
                 continue
             except Exception as exc:
+                normalized = _transient_model_error(exc)
                 chain_errors.append("第%d档 %s 异常(%s)" % (idx, _ref, type(exc).__name__))
-                last_exc = exc
+                last_exc = normalized if normalized is not None else exc
                 continue
             if response.tool_calls:
                 chain_errors.append("第%d档 %s 意外工具调用" % (idx, _ref))
