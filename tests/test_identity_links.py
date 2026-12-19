@@ -132,3 +132,21 @@ class TestMigration(Base):
         # 撤销后旧号继续正常记录
         self.record("qq:dm:old", ["qq:old"], "qq:old", "旧号后续", 3)
         assert self.store.active("qq:dm:old")
+
+
+class TestSessionMigration(Base):
+    def test_session_migrate_and_undo(self):
+        self.record("qq:gm:A", ["qq:u"], "qq:u", "旧群消息", 1)
+        self.record("wx:gm:B", ["wx:u"], "wx:u", "新群消息", 2)
+        preview = self.store.identity_migrate_preview(
+            "qq:gm:A", "wx:gm:B", "session", "migrate"
+        )
+        res = self.store.identity_migrate_apply(
+            "qq:gm:A", "wx:gm:B", "session", "migrate", preview["plan_hash"]
+        )
+        assert res["migration_id"]
+        assert {r["sid"] for r in self.store.active("wx:gm:B")} == {"wx:gm:B"}
+        assert self.store.resolve_alias("qq:gm:A") == "wx:gm:B"
+        assert self.store.identity_migration_undo(res["migration_id"])["ok"]
+        assert len(self.store.active("qq:gm:A")) == 1
+        assert self.store.resolve_alias("qq:gm:A") == "qq:gm:A"

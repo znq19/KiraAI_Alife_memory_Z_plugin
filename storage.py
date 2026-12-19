@@ -4212,7 +4212,7 @@ class Store:
                     "UPDATE entity_names SET entity_id=? WHERE id=?", (new, row["id"])
                 )
             # 7) 删除源实体/源会话实体，写别名
-            for old in [x for x in (source_id, source_sid) if x]:
+            for old in list(dict.fromkeys(x for x in (source_id, source_sid) if x)):
                 if old == target_id or old == target_sid:
                     continue
                 db.execute("DELETE FROM entities WHERE id=?", (old,))
