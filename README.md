@@ -475,6 +475,11 @@ L0（原始消息层）只增不减（软删 + 冷层，从不真删 ✓），�
 - 成本杠杆 ✓：`compress_model`（可指便宜模型）+ 限流 + 幂等键（轮末记录 id ✓）
 - **明确不做** ✗：命中就调模型 ✗；让启发式**直接写永久记忆** ✗（会绕过审计/合并/去重 ✓）
 
+### v2.25.2 —— 模型连接读取中断（ReadError）自动重试
+
+- 模型调用单模型路径与回退链现在识别 httpx/httpcore/aiohttp 的 `ReadError / WriteError / ConnectError / RemoteProtocolError / TimeoutException`，统一归一为 `ConnectionError / TimeoutError`，走现有 `model_retries` 重试；审计/压缩/整理等后台任务不再因一次连接中断直接失败。
+- 失败详情改为可读的「模型连接中断：…（ReadError）…」并提示可点「立即重试」，不再只显示裸 `ReadError`。
+
 ### v2.25.1 —— 失态过滤提示词改为行为形态描述 + 旧默认自动迁移
 
 - 默认 `ooc_filter_prompt` 改为按**发言形态**过滤（拒绝/推脱/收住/不展开/转话题/劝退/道歉即失态；不写「安全对齐/平台规则/成人色情」等因果或敏感词），压缩/整理/审计/合并/去重/归档清理的用途尾巴同步去掉「安全对齐」措辞。

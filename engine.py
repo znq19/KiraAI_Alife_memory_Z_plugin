@@ -972,6 +972,12 @@ def failure_detail(exc):
             "模型超时：已按配置重试，原始记忆未丢失。可更换压缩模型、提高模型超时"
             "或减小每批条数；自动整理冷却5分钟后再试。"
         )
+    if isinstance(exc, ConnectionError):
+        message = str(exc).strip() or "网络读取失败"
+        return (
+            "模型连接中断：" + message + "。已按配置重试，原始记忆未丢失；"
+            "可检查模型服务/网络后点「立即重试」。"
+        )[:200]
     if str(exc) == "structured_output_rejected":
         return (
             "structured_output_rejected · "
