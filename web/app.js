@@ -4027,10 +4027,7 @@ $("#oocConfirmOk").onclick = () =>
     $("#oocConfirm").classList.remove("show");
     if (action) await action();
   });
-$("#oocScan").onclick = () => guard(() => oocOpen("all"));
-$("#oocClean").onclick = () => guard(() => oocOpen("bad"));
-$("#oocReview").onclick = () => guard(() => oocOpen("gray"));
-$("#oocArchiveClean").onclick = () => guard(() => oocOpen("mixed"));
+$("#oocOpen").onclick = () => guard(() => oocOpen("all"));
 $("#repairNames").onclick = () =>
   guard(async () => {
     const button = $("#repairNames");
