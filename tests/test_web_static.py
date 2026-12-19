@@ -9,7 +9,7 @@ from pathlib import Path
 
 WEB = Path(__file__).resolve().parents[1] / "web"
 # 运行期由 JS 动态创建的元素，本来就不在 index.html 里
-DYNAMIC_IDS = {"graphClear", "newSid"}
+DYNAMIC_IDS = {"graphClear", "newSid", "oocSelectAll"}
 
 
 def test_every_referenced_id_exists():

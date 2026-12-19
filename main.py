@@ -68,6 +68,7 @@ from .contracts import (
     HIDDEN_SETTINGS,
     ConfigEdit,
     OocCleanup,
+    OocReview,
     ArchiveCleanup,
     TrashPurge,
     TrashRestore,
@@ -7120,6 +7121,11 @@ class AlifeMemoryPlugin(BasePlugin):
             "scanned": len(ids[:200]),
         }
 
+    @register.api(method="GET", path="/maintenance/ooc/scan", auth=True)
+    async def api_ooc_scan(self):
+        """完整失态扫描结果（只读）：事实与摘要逐条带原因、证据与类型。"""
+        return await self.store.call("ooc_cleanup", False, detail=True)
+
     @register.api(method="POST", path="/maintenance/ooc", auth=True)
     async def api_ooc_cleanup(self, request: Request):
         """扫描/清理失态残留：apply=false 只读预览；true 软删（回收站可还原）。"""
@@ -7127,44 +7133,70 @@ class AlifeMemoryPlugin(BasePlugin):
         return await self.store.call("ooc_cleanup", bool(value.apply))
 
     @register.api(method="POST", path="/maintenance/ooc/review", auth=True)
-    async def api_ooc_review(self):
-        """用审计模型复核灰区事实（按批、限量；每批走原审计契约与版本）。"""
+    async def api_ooc_review(self, request: Request):
+        """用审计模型复核灰区事实；ids 为空=按批复核全部，否则只复核指定条目。"""
         if not self.runtime_settings().enabled:
             raise HTTPException(409, "记忆系统已暂停")
+        value = await self.body(request, OocReview)
+        wanted = [str(item).strip() for item in (value.ids or []) if str(item).strip()]
         cfg = self.runtime_settings()
         batch_size = max(1, min(50, int(getattr(cfg, "audit_batch", 20) or 20)))
         totals = {"scanned": 0, "keep": 0, "correct": 0, "merge": 0, "retract": 0}
+        results = []
         batches = 0
         try:
-            while batches < 5:
-                rows = await self.store.call("ooc_gray_facts", batch_size)
-                if not rows:
-                    break
-                counts = await self.engine.audit(
-                    rows[0].get("sid") or "", candidates=rows
+            if wanted:
+                rows = await self.store.call(
+                    "ooc_gray_facts", len(wanted), ids=wanted
                 )
-                for key in totals:
-                    if isinstance(counts.get(key), int):
-                        totals[key] += counts[key]
-                batches += 1
-                if len(rows) < batch_size:
-                    break
+                for row in rows:
+                    counts = await self.engine.audit(
+                        row.get("sid") or "", candidates=[row]
+                    )
+                    for key in totals:
+                        if isinstance(counts.get(key), int):
+                            totals[key] += counts[key]
+                    result = {"id": row.get("id") or ""}
+                    for key in ("keep", "correct", "merge", "retract"):
+                        if counts.get(key):
+                            result[key] = counts[key]
+                    results.append(result)
+                batches = 1 if rows else 0
+            else:
+                while batches < 5:
+                    rows = await self.store.call("ooc_gray_facts", batch_size)
+                    if not rows:
+                        break
+                    counts = await self.engine.audit(
+                        rows[0].get("sid") or "", candidates=rows
+                    )
+                    for key in totals:
+                        if isinstance(counts.get(key), int):
+                            totals[key] += counts[key]
+                    batches += 1
+                    if len(rows) < batch_size:
+                        break
         except Exception as exc:
             logger.warning("[记忆·Z] 灰区审计复核失败：%s", type(exc).__name__)
             raise HTTPException(502, "审计模型复核失败，请稍后重试") from None
-        return {"ok": True, "batches": batches, **totals}
+        payload = {"ok": True, "batches": batches, **totals}
+        if wanted:
+            payload["results"] = results
+        return payload
 
     @register.api(method="POST", path="/maintenance/ooc/archives/rewrite", auth=True)
     async def api_ooc_archive_rewrite(self, request: Request):
         """预览/应用混合 L1+ 摘要重写（只删失态句，版本可恢复）。
 
-        预览调用压缩模型返回 old/new；应用直接写回预览确认过的 summary，
-        不再二次调用模型（省 token 且保证所见即所得）。
+        预览调用压缩模型返回 old/new（可传 id 指定条目）；应用直接写回预览
+        确认过的 summary，不再二次调用模型（省 token 且保证所见即所得）。
         """
         value = await self.body(request, ArchiveCleanup)
         try:
             if not value.apply:
-                return await self.engine.rewrite_mixed_archive("", preview=True)
+                return await self.engine.rewrite_mixed_archive(
+                    str(value.id or "").strip(), preview=True
+                )
             if not str(value.id or "").strip() or not str(value.summary or "").strip():
                 raise ValueError("archive id/summary required")
             changed = await self.store.call(

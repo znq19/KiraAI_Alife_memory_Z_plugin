@@ -3069,23 +3069,31 @@ class Store:
                 "relations": relations_changed,
             }
 
-    def ooc_gray_facts(self, limit=20, recheck_seconds=86400):
+    def ooc_gray_facts(self, limit=20, recheck_seconds=86400, ids=None):
         """Tier-B candidates (ambiguous refusal wording) for optional audit review.
 
         Recently audited rows are skipped so repeated clicks advance instead of
-        re-reviewing the same kept facts.
+        re-reviewing the same kept facts.  Explicit ``ids`` bypasses that cutoff
+        so the UI's per-item “复核这条” always works.
         """
         cutoff = time.time() - max(0, int(recheck_seconds or 0))
+        wanted = [str(value) for value in (ids or []) if str(value or "").strip()]
         with self.connect() as db:
             # Cheap prefilter on raw content first; only parse full JSON rows for
             # the few rows that actually carry a refusal cue.
-            cue_rows = [
-                r
-                for r in db.execute(
+            if wanted:
+                rows = db.execute(
+                    "SELECT * FROM facts WHERE deleted=0 AND id IN (%s)"
+                    % ",".join("?" * len(wanted)),
+                    tuple(wanted),
+                ).fetchall()
+            else:
+                rows = db.execute(
                     "SELECT * FROM facts WHERE deleted=0 AND (audited=0 OR audited < ?)",
                     (cutoff,),
-                )
-                if hygiene.looks_like_ooc_cue(r["content"] or "")
+                ).fetchall()
+            cue_rows = [
+                r for r in rows if hygiene.looks_like_ooc_cue(r["content"] or "")
             ]
             facts = [self.row(r) for r in cue_rows]
             source_roles = {}
@@ -3110,7 +3118,7 @@ class Store:
                 ):
                     continue
                 out.append(fact)
-                if len(out) >= max(1, int(limit or 20)):
+                if not wanted and len(out) >= max(1, int(limit or 20)):
                     break
         return out
 
@@ -3193,7 +3201,136 @@ class Store:
             db.commit()
         return True
 
-    def ooc_cleanup(self, apply=False, sample_limit=8):
+    def _ooc_scan_items(self, db, tier_a, tier_b, pure_archives, mixed_archives):
+        """Detailed, UI-friendly scan items (read-only)."""
+        facts = [*tier_a, *tier_b]
+        all_sources = {
+            str(source)
+            for fact in facts
+            for source in (fact.get("sources") or [])
+            if source
+        }
+        records = {}
+        ordered = list(all_sources)
+        for start in range(0, len(ordered), 500):
+            chunk = ordered[start : start + 500]
+            for r in db.execute(
+                "SELECT id,role,speaker,summary,content,start FROM records "
+                "WHERE id IN (%s)" % ",".join("?" * len(chunk)),
+                tuple(chunk),
+            ):
+                records[r["id"]] = dict(r)
+        subjects = {str(f.get("subject") or "") for f in facts if f.get("subject")}
+        names = {}
+        if subjects:
+            for r in db.execute(
+                "SELECT id,name FROM entities WHERE id IN (%s)"
+                % ",".join("?" * len(subjects)),
+                tuple(subjects),
+            ):
+                names[r["id"]] = str(r["name"] or "")
+
+        def subject_name(value):
+            subject = str(value or "")
+            if subject in (identity.SELF, identity.SELF_ID):
+                return "我"
+            return names.get(subject) or subject
+
+        def evidence(sources):
+            rows = []
+            for source in list(sources or [])[:5]:
+                rec = records.get(str(source))
+                if not rec:
+                    continue
+                role = str(rec.get("role") or "")
+                text = str(rec.get("summary") or rec.get("content") or "").strip()
+                if len(text) > 240:
+                    text = text[:240] + "…"
+                rows.append(
+                    {
+                        "who": str(rec.get("speaker") or "")
+                        or ("助手" if role == "assistant" else "用户"),
+                        "when": time.strftime(
+                            "%m-%d %H:%M",
+                            time.localtime(float(rec.get("start") or 0)),
+                        )
+                        if rec.get("start")
+                        else "",
+                        "text": text,
+                    }
+                )
+            return rows
+
+        items = []
+        for tier, group, why in (
+            (
+                "bad",
+                tier_a,
+                "主体是助手自己，或来源全部是助手发言；内容明确是拒绝、推脱、收住、转话题或道歉。",
+            ),
+            (
+                "gray",
+                tier_b,
+                "可能是用户自己的拒绝，或主体/来源不够明确；需要你确认或让审计模型复核。",
+            ),
+        ):
+            for fact in group:
+                items.append(
+                    {
+                        "id": fact["id"],
+                        "kind": "fact",
+                        "tier": tier,
+                        "sid": fact.get("sid") or "",
+                        "subject": fact.get("subject") or "",
+                        "subject_name": subject_name(fact.get("subject")),
+                        "category": fact.get("category") or "",
+                        "content": fact.get("content") or "",
+                        "reason": fact.get("reason") or "",
+                        "scenario": fact.get("scenario") or "",
+                        "importance": int(fact.get("importance") or 5),
+                        "revision": int(fact.get("revision") or 0),
+                        "time": time.strftime(
+                            "%m-%d %H:%M",
+                            time.localtime(
+                                float(fact.get("event_at") or fact.get("created") or 0)
+                            ),
+                        )
+                        if (fact.get("event_at") or fact.get("created"))
+                        else "",
+                        "why": why,
+                        "evidence": evidence(fact.get("sources")),
+                    }
+                )
+        for tier, group, why in (
+            (
+                "pure",
+                pure_archives,
+                "摘要里只有失态内容，没有其它有效信息；可以移入回收站（可还原）。",
+            ),
+            (
+                "mixed",
+                mixed_archives,
+                "摘要里既有正常内容，也有失态句；重写只会删除失态句，其余内容不变。",
+            ),
+        ):
+            for row in group:
+                items.append(
+                    {
+                        "id": row["id"],
+                        "kind": "archive",
+                        "tier": tier,
+                        "sid": row.get("sid") or "",
+                        "level": int(row.get("level") or 0),
+                        "summary": row.get("summary") or "",
+                        "clean": row.get("_clean") or "",
+                        "revision": int(row.get("revision") or 0),
+                        "why": why,
+                        "evidence": [],
+                    }
+                )
+        return items
+
+    def ooc_cleanup(self, apply=False, sample_limit=8, detail=False):
         """Scan/soft-delete OOC refusal residue in facts and L1+ archives.
 
         Zero model calls.  Only high-precision candidates are touched; mixed
@@ -3206,7 +3343,8 @@ class Store:
             # the whole library on every maintenance click).
             cue_facts = []
             for r in db.execute(
-                "SELECT id,sid,subject,category,content,sources FROM facts WHERE deleted=0"
+                "SELECT id,sid,subject,category,content,reason,scenario,importance,revision,"
+                "event_at,created,sources FROM facts WHERE deleted=0"
             ):
                 content = r["content"] or ""
                 if not hygiene.looks_like_ooc_cue(content):
@@ -3222,6 +3360,12 @@ class Store:
                         "subject": r["subject"],
                         "category": r["category"],
                         "content": content,
+                        "reason": r["reason"] or "",
+                        "scenario": r["scenario"] or "",
+                        "importance": int(r["importance"] or 5),
+                        "revision": int(r["revision"] or 0),
+                        "event_at": r["event_at"],
+                        "created": r["created"],
                         "sources": sources if isinstance(sources, list) else [],
                     }
                 )
@@ -3253,14 +3397,20 @@ class Store:
 
             pure_archives, mixed_archives = [], []
             for r in db.execute(
-                "SELECT id,sid,summary FROM records "
+                "SELECT id,sid,level,summary,revision FROM records "
                 "WHERE level>=1 AND permanent=0 AND deleted=0"
             ):
                 summary = str(r["summary"] or "")
                 verdict = hygiene.classify_archive_summary(summary)
                 if not verdict["ooc"]:
                     continue
-                row = {"id": r["id"], "sid": r["sid"], "summary": summary}
+                row = {
+                    "id": r["id"],
+                    "sid": r["sid"],
+                    "level": int(r["level"] or 0),
+                    "summary": summary,
+                    "revision": int(r["revision"] or 0),
+                }
                 if verdict["pure"]:
                     pure_archives.append({**row, "_clean": verdict["clean"]})
                 else:
@@ -3294,6 +3444,10 @@ class Store:
                     ],
                 },
             }
+            if detail:
+                report["items"] = self._ooc_scan_items(
+                    db, tier_a, tier_b, pure_archives, mixed_archives
+                )
             if not apply:
                 return report
 
