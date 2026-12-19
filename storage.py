@@ -4087,7 +4087,7 @@ class Store:
                 for row in db.execute(sql, args).fetchall():
                     self._mig_add_before(db, mid, table, row)
             snap("entities", "SELECT * FROM entities WHERE id IN (SELECT value FROM json_each(?))",
-                 (dump([source_id, source_sid] if source_sid else [source_id]),))
+                 (dump([x for x in (source_id, source_sid, target_id, target_sid) if x]),))
             snap("entity_names", "SELECT * FROM entity_names WHERE entity_id IN (SELECT value FROM json_each(?))",
                  (dump([source_id, source_sid] if source_sid else [source_id]),))
             if kind == "user":

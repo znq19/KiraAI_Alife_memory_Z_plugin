@@ -3406,6 +3406,12 @@ async function identityRefreshMigrations() {
 }
 async function identityLoad(n) {
   identityCurrent = n;
+  const sections = $("#identitySections");
+  if (n.id === "self" || n.id === "legacy:self" || n.id === "global" || n.id === "unscoped") {
+    sections.classList.add("hide");
+    return;
+  }
+  sections.classList.remove("hide");
   const isSession = n.kind === "session";
   $("#identityLinkTitle").textContent = isSession ? "关联群聊会话" : "关联账号（同一个人，多个号）";
   $("#identityLinkHelp").textContent = isSession

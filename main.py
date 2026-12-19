@@ -2550,7 +2550,8 @@ class AlifeMemoryPlugin(BasePlugin):
         任一处参数不同 ⇒ 键不同 ⇒ 不命中 ⇒ 自动回落实时查询（结果不变 ✓）
         """
         reach = cfg.top_k * (2 if keyword_hit else 1)
-        return ("search", sid, query, tuple(users or ()), cfg.recall_scope, reach * 2, sid,
+        skey = getattr(self, "session_key", lambda value: value)(sid)
+        return ("search", skey, query, tuple(users or ()), cfg.recall_scope, reach * 2, skey,
                 cfg.search_active_only, cfg.cold_after_days, cfg.recall_skip_media,
                 tuple(sorted(prefer.items())))
 
@@ -2888,8 +2889,9 @@ class AlifeMemoryPlugin(BasePlugin):
         到真正注入时这些查询已经命中缓存。
         """
         try:
+            _skey = getattr(self, "session_key", lambda value: value)(sid)
             await asyncio.gather(
-                self.memo(("context", sid, tuple(users or ()), scope),
+                self.memo(("context", _skey, tuple(users or ()), scope),
                           lambda: self.store.call("context", sid, users, scope=scope)),
                 self.memo(
                     ("spaced_names",), lambda: self.store.call("spaced_names")
@@ -3522,7 +3524,7 @@ class AlifeMemoryPlugin(BasePlugin):
         started = time.monotonic()
         rows, keep_names, subjects = await asyncio.gather(
             self.memo(
-                ("context", sid, tuple(users), cfg.recall_scope),
+                ("context", self.session_key(sid), tuple(users), cfg.recall_scope),
                 lambda: self.store.call(
                     "context", sid, users, scope=cfg.recall_scope
                 ),
