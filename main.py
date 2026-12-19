@@ -2223,7 +2223,7 @@ class AlifeMemoryPlugin(BasePlugin):
     def _on_compressed(self, sid):
         """压缩完成回调：解除该会话的「已给过」压制 ✓（**只放行** ✓ 不动任何数据 ✓）"""
         try:
-            n = self.seen_window.forget_sid(sid)
+            n = self.seen_window.forget_sid(self.session_key(sid))
             if n:
                 logger.info("[记忆·Z] 压缩完成 ⇒ 解除会话 %s 的已给过压制（%d 条可重发）", sid, n)
         except Exception:
@@ -4980,10 +4980,12 @@ class AlifeMemoryPlugin(BasePlugin):
         ):
             return row
         if row["sid"] != event.sid and cfg.recall_scope != "global":
-            if cfg.recall_scope != "linked" or not set(row["users"]) & set(
-                user_ids(event)
-            ):
-                raise ValueError("archive outside configured scope")
+            _sids = await self.store.call("session_group_ids", event.sid)
+            if row["sid"] not in _sids:
+                if cfg.recall_scope != "linked" or not set(row["users"]) & set(
+                    user_ids(event)
+                ):
+                    raise ValueError("archive outside configured scope")
         return row
 
     async def read_archive(
@@ -5000,7 +5002,11 @@ class AlifeMemoryPlugin(BasePlugin):
                 raise ValueError("invalid archive paging")
             id = await self.store.call("real_id", id)  # 短码或全 id 都认
             row = await self.accessible(event, id)
-            recall_key = (event.sid, tuple(user_ids(event)), self.settings.recall_scope)
+            recall_key = (
+                self.session_key(event.sid),
+                tuple(user_ids(event)),
+                self.settings.recall_scope,
+            )
             self.seen_window.remember(recall_key, "", [id])
             names = await self.store.call("entities", ids=[row["sid"], *row["users"]])
             archive = archive_view(row, child_offset, child_count, include_content)
@@ -5215,7 +5221,11 @@ class AlifeMemoryPlugin(BasePlugin):
                 exclude_ids = [
                     await self.store.call("real_id", value) for value in exclude_ids
                 ]
-            key = (event.sid, tuple(user_ids(event)), self.settings.recall_scope)
+            key = (
+                self.session_key(event.sid),
+                tuple(user_ids(event)),
+                self.settings.recall_scope,
+            )
             previous = self.seen_window.get(key)
             if next_batch and not (keyword or prompt):
                 prompt = previous["query"]
@@ -5550,7 +5560,11 @@ class AlifeMemoryPlugin(BasePlugin):
             return self.recall_result(event, {"ok": False, "error": "memory_paused"})
         if type(offset) != int or offset < 0:
             return self.recall_result(event, {"ok": False, "error": "invalid_offset"})
-        key = (event.sid, tuple(user_ids(event)), self.settings.recall_scope)
+        key = (
+            self.session_key(event.sid),
+            tuple(user_ids(event)),
+            self.settings.recall_scope,
+        )
         seen = self.seen_window.get(key)["facts"]
         # ★ 2026-09-25：先算查询 —— **有查询才扩池** ✓
         #   否则扩了没人精修 ⇒ 一次塞 3 倍事实 ✗ 而且会被记成"已见"白烧掉 ✓
