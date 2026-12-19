@@ -1557,6 +1557,10 @@ class Store:
             return value
         if db is None and not self._identity_links_exist():
             return value
+        if db is None:
+            cached = self._group_cache.get(("alias", value))
+            if cached is not None:
+                return cached
         seen = set()
         while value and value not in seen:
             seen.add(value)
@@ -1577,6 +1581,8 @@ class Store:
             if not nxt or nxt in seen:
                 break
             value = nxt
+        if db is None:
+            self._group_cache[("alias", str(entity_id or "").strip())] = value
         return value
 
     def identity_group_ids(self, entity_id):
@@ -1615,12 +1621,20 @@ class Store:
         entity_id = str(entity_id or "").strip()
         if not entity_id:
             return ""
+        if not self._identity_links_exist():
+            return entity_id
+        entity_id = self.resolve_alias(entity_id)
+        cached = self._group_cache.get(("groupkey", entity_id))
+        if cached is not None:
+            return cached
         with self.connect() as db:
             row = db.execute(
                 "SELECT group_id FROM identity_group_members WHERE entity_id=?",
                 (entity_id,),
             ).fetchone()
-        return row["group_id"] if row else entity_id
+        key = row["group_id"] if row else entity_id
+        self._group_cache[("groupkey", entity_id)] = key
+        return key
 
     @staticmethod
     def _dm_user_id(sid):
