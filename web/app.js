@@ -3459,6 +3459,12 @@ function oocUpdateSelectionBar() {
           : "一键生成改写预览（" + n + "）"
       : "一键处理所选（" + n + "）";
   $("#oocBatchOne").textContent = label;
+  const canTrash = types.has("gray") || types.has("mixed");
+  const trashBtn = $("#oocBatchTrash");
+  if (trashBtn) {
+    trashBtn.classList.toggle("hide", !canTrash);
+    trashBtn.textContent = "移入回收站（" + n + "）";
+  }
 }
 function oocRenderStats() {
   const c = oocCounts();
@@ -3845,6 +3851,46 @@ function oocConfirmLines(chosen) {
   if (counts.mixed) lines.push('<div class="line"><b>' + counts.mixed + " 条混合摘要</b><span>调用压缩模型逐条生成改写预览（不写入）；预览后再确认写入（旧版本可恢复）</span></div>");
   return lines.join("") + '<div class="ooc-confirm-note">处理后会显示每条结果；所有改动都会留版本或进入回收站，可随时还原。永久记忆和锁定记忆不会被处理。</div>';
 }
+function oocTrashConfirmLines(chosen) {
+  const counts = { bad: 0, gray: 0, pure: 0, mixed: 0 };
+  chosen.forEach((x) => {
+    if (counts[x.tier] !== undefined) counts[x.tier] += 1;
+  });
+  const lines = [];
+  if (counts.bad) lines.push('<div class="line"><b>' + counts.bad + " 条确定失态</b><span>移入回收站（可还原）</span></div>");
+  if (counts.gray) lines.push('<div class="line"><b>' + counts.gray + " 条灰区</b><span>移入回收站（可还原）</span></div>");
+  if (counts.pure) lines.push('<div class="line"><b>' + counts.pure + " 条纯失态摘要</b><span>移入回收站（可还原）</span></div>");
+  if (counts.mixed) lines.push('<div class="line"><b>' + counts.mixed + " 条混合摘要</b><span>整条摘要移入回收站（可还原，不重写）</span></div>");
+  return lines.join("") + '<div class="ooc-confirm-note">不会调用模型，直接移入回收站；之后可在回收站还原。混合摘要整条移入回收站，不会改写正文。</div>';
+}
+async function oocTrashSelected() {
+  const chosen = [...oocState.selected]
+    .map((id) => oocState.items.find((x) => x.id === id))
+    .filter(Boolean);
+  if (!chosen.length) return toast("先勾选条目");
+  oocAskConfirm({
+    title: "把所选 " + chosen.length + " 条移入回收站？",
+    sub: "不调用模型；移入回收站后可在回收站还原。",
+    body: oocTrashConfirmLines(chosen),
+    okText: "移入回收站",
+    onOk: async () => {
+      let ok = 0;
+      let failed = 0;
+      for (const item of chosen) {
+        try {
+          await oocTrash(item);
+          ok += 1;
+          oocState.selected.delete(item.id);
+        } catch (e) {
+          failed += 1;
+        }
+      }
+      oocState.selected.clear();
+      await oocReload();
+      toast("已移入回收站 " + ok + " 条（可还原）" + (failed ? " · 失败 " + failed : ""));
+    },
+  });
+}
 async function oocProcessSelected() {
   const chosen = [...oocState.selected]
     .map((id) => oocState.items.find((x) => x.id === id))
@@ -3956,6 +4002,7 @@ $("#oocBatchKeep").onclick = () => {
   oocRender();
   toast("已保留所选条目，记忆未改变");
 };
+$("#oocBatchTrash").onclick = () => oocTrashSelected();
 $("#oocBatchOne").onclick = () => {
   const chosen = [...oocState.selected]
     .map((id) => oocState.items.find((x) => x.id === id))
@@ -3980,10 +4027,7 @@ $("#oocConfirmOk").onclick = () =>
     $("#oocConfirm").classList.remove("show");
     if (action) await action();
   });
-$("#oocScan").onclick = () => guard(() => oocOpen("all"));
-$("#oocClean").onclick = () => guard(() => oocOpen("bad"));
-$("#oocReview").onclick = () => guard(() => oocOpen("gray"));
-$("#oocArchiveClean").onclick = () => guard(() => oocOpen("mixed"));
+$("#oocOpen").onclick = () => guard(() => oocOpen("all"));
 $("#repairNames").onclick = () =>
   guard(async () => {
     const button = $("#repairNames");
