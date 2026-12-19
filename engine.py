@@ -2423,12 +2423,12 @@ class Engine:
             groups_view = []
             for index, group in enumerate(batch, 1):
                 members = sorted(group, key=lambda r: (-r["time"], r["id"]))
+                _subjects = sorted({str(r.get("subject") or "") for r in group})
                 facts_view = []
                 for position, row in enumerate(members, 1):
                     alias = "g%d-%d" % (index, position)
                     group_aliases[alias] = row["id"]
-                    facts_view.append(
-                        {
+                    _fv = {
                             "id": alias,
                             "category": str(row.get("category") or ""),
                             "content": row["content"],
@@ -2436,8 +2436,10 @@ class Engine:
                             "scenario": row["scenario"],
                             "tags": row.get("tags") or [],
                             **tfield("time", full_time(row["time"])),
-                        }
-                    )
+                    }
+                    if len(_subjects) > 1:
+                        _fv["subject"] = str(row.get("subject") or "")
+                    facts_view.append(_fv)
                 evidence, seen = [], set()
                 for row in (group if cfg.fact_merge_evidence else []):
                     for source in row["sources"]:
@@ -2466,6 +2468,7 @@ class Engine:
                 )
                 _group_view = {
                     "subject": group[0]["subject"],
+                    **({"subjects": _subjects} if len(_subjects) > 1 else {}),
                     "facts": facts_view,
                     # 判定依据：这组事实各自的来源原文（有证据才敢「必动作」）
                     "evidence": evidence,
@@ -2546,9 +2549,20 @@ class Engine:
                     str(verdict.get("category") or "").strip()
                     or target["category"]
                 )
+                _sids = {r["sid"] for r in group}
+                _same_session_group = False
+                if len(_sids) > 1:
+                    try:
+                        _first_group = set(
+                            self.store.session_group_ids(next(iter(_sids)))
+                        )
+                        _same_session_group = _sids <= _first_group
+                    except Exception:
+                        _same_session_group = False
                 new_sid = (
                     identity.GLOBAL
-                    if len({r["sid"] for r in group}) > 1
+                    if len(_sids) > 1
+                    and not _same_session_group
                     and cfg.cross_session_merge
                     and _target_cat in self.CROSS_SESSION_CATEGORIES
                     else ""
