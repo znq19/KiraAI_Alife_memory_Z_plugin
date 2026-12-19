@@ -894,9 +894,10 @@ class Store:
         cutoff = time.time() - max(0, int(days)) * 86400
         with self.connect() as db:
             row = db.execute(
-                "SELECT 1 FROM records WHERE sid=? AND level=100 AND deleted=0"
-                " AND active=1 AND cold=0 AND (tidy_at=0 OR tidy_at<?) LIMIT 1",
-                (sid, cutoff),
+                "SELECT 1 FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                " AND level=100 AND deleted=0 AND active=1 AND cold=0"
+                " AND (tidy_at=0 OR tidy_at<?) LIMIT 1",
+                (dump(self.session_group_ids(sid) or [sid]), cutoff),
             ).fetchone()
         return bool(row)
 
@@ -3082,9 +3083,9 @@ class Store:
         target = normalize_text(content)
         with self.connect() as db:
             for row in db.execute(
-                "SELECT * FROM records WHERE sid=? AND permanent=1 AND deleted=0 "
-                "ORDER BY end DESC,id",
-                (sid,),
+                "SELECT * FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                " AND permanent=1 AND deleted=0 ORDER BY end DESC,id",
+                (dump(self.session_group_ids(sid) or [sid]),),
             ):
                 if normalize_text(row["content"]) == target:
                     return self.row(row)
@@ -3099,8 +3100,8 @@ class Store:
         clause = "permanent=1 AND deleted=0 AND active=1"
         args = ()
         if not all_sessions:
-            clause += " AND sid=?"
-            args = (sid,)
+            clause += " AND sid IN (SELECT value FROM json_each(?))"
+            args = (dump(self.session_group_ids(sid) or [sid]),)
         with self.connect() as db:
             return [
                 self.row(row)
@@ -4354,8 +4355,9 @@ class Store:
             row = db.execute(
                 "SELECT sum(CASE WHEN active=1 AND cold=0 THEN 1 ELSE 0 END) AS live, "
                 "sum(CASE WHEN active=0 OR cold=1 THEN 1 ELSE 0 END) AS archived "
-                "FROM records WHERE sid=? AND permanent=1 AND deleted=0",
-                (sid,),
+                "FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                " AND permanent=1 AND deleted=0",
+                (dump(self.session_group_ids(sid) or [sid]),),
             ).fetchone()
         return {"live": row["live"] or 0, "archived": row["archived"] or 0}
 
@@ -5556,9 +5558,10 @@ class Store:
                 rows = [
                     self.row(r)
                     for r in db.execute(
-                        "SELECT * FROM records WHERE sid=? AND permanent=1 AND deleted=0"
-                        " AND active=1 AND cold=0" + locked_clause,
-                        (sid,),
+                        "SELECT * FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                        " AND permanent=1 AND deleted=0 AND active=1 AND cold=0"
+                        + locked_clause,
+                        (dump(self.session_group_ids(sid) or [sid]),),
                     )
                 ]
         if ids:
