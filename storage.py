@@ -1674,6 +1674,7 @@ class Store:
     def identity_groups_for(self, entity_ids):
         """批量版 identity_group_ids（主 LLM 注入的组说明用，避免 N 次查询）。"""
         ids = [str(x).strip() for x in (entity_ids or []) if str(x or "").strip()]
+        ids = [self.resolve_alias(x) for x in ids]
         ids = list(dict.fromkeys(ids))
         if not ids:
             return {}
@@ -4172,6 +4173,8 @@ class Store:
         target_id = str(target_id or "").strip()
         kind = str(kind or "user")
         mode = str(mode or "migrate")
+        source_id = self.resolve_alias(source_id)
+        target_id = self.resolve_alias(target_id)
         plan = self.identity_migrate_preview(source_id, target_id, kind, mode)
         if plan_hash and plan["plan_hash"] != plan_hash:
             raise ValueError("plan changed; preview again")
