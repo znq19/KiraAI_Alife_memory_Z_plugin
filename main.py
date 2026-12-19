@@ -7228,6 +7228,16 @@ class AlifeMemoryPlugin(BasePlugin):
                 "identity_group_create", value.kind, value.entity_ids,
                 "关联账号" if value.kind == "user" else "关联群聊会话",
             )
+            # 关联后把成员会话里可能积压的 L0 交给普通压缩队列；
+            # 不跨 sid 合并压缩、不额外调用模型（与现有自动压缩概率一致）。
+            try:
+                if self.runtime_settings().probability:
+                    for sid in await self.store.call(
+                        "session_group_ids", value.entity_ids[0]
+                    ):
+                        await self.engine.enqueue("compress", sid, automatic=True)
+            except Exception:
+                logger.debug("[记忆·Z] 关联后排队压缩失败（不影响关联）", exc_info=True)
             return {**preview, "ok": True, "group_id": gid, "applied": True}
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None

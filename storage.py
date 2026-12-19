@@ -3960,12 +3960,11 @@ class Store:
             raise ValueError("invalid source or target")
         if source_id in ("self", "global", "unscoped") or target_id in ("self", "global", "unscoped"):
             raise ValueError("protected entity")
-        if int(mode == "rename"):
-            adapter, number, session = identity.split_adapter(target_id)
-            if not adapter or not number:
-                raise ValueError("target format invalid")
-            if (kind == "user" and session) or (kind == "session" and session != "gm"):
-                raise ValueError("target format invalid")
+        adapter, number, session = identity.split_adapter(target_id)
+        if not adapter or not number:
+            raise ValueError("target format invalid")
+        if (kind == "user" and session) or (kind == "session" and session != "gm"):
+            raise ValueError("target format invalid")
         with self.connect() as db:
             src = db.execute("SELECT * FROM entities WHERE id=?", (source_id,)).fetchone()
             if not src:
