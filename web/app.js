@@ -3383,6 +3383,15 @@ const oocState = {
   previews: {},
   busy: false,
 };
+let oocConfirmAction = null;
+function oocAskConfirm({ title, sub, body, okText, onOk }) {
+  $("#oocConfirmTitle").textContent = title || "确认操作？";
+  $("#oocConfirmSub").textContent = sub || "";
+  $("#oocConfirmBody").innerHTML = body || "";
+  $("#oocConfirmOk").textContent = okText || "确认";
+  oocConfirmAction = onOk || null;
+  $("#oocConfirm").classList.add("show");
+}
 function oocBadge(tier) {
   return {
     bad: '<span class="ooc-badge bad">确定失态</span>',
@@ -3447,7 +3456,7 @@ function oocUpdateSelectionBar() {
         ? "一键移入回收站（" + n + "）"
         : types.has("gray")
           ? "一键复核所选（" + n + "）"
-          : "一键重写所选（" + n + "）"
+          : "一键生成改写预览（" + n + "）"
       : "一键处理所选（" + n + "）";
   $("#oocBatchOne").textContent = label;
 }
@@ -3753,36 +3762,75 @@ async function oocDoAction(act, id) {
     return;
   }
   if (act === "review") {
-    const res = await api("/maintenance/ooc/review", { ids: [id] });
-    toast("审计模型复核完成：" + oocResultText(res.results && res.results[0]));
-    await oocReload();
+    oocAskConfirm({
+      title: "调用审计模型复核这条？",
+      sub: "会读取这条事实和原文证据；可能产生模型费用，结果只会保留、纠正、合并或撤回。",
+      body:
+        '<div class="line"><b>这条记忆</b><span>' +
+        esc(item.content) +
+        "</span></div>" +
+        '<div class="ooc-confirm-note">复核结果会写入版本，可随时还原；不会直接删除原文。</div>',
+      okText: "开始复核",
+      onOk: async () => {
+        const res = await api("/maintenance/ooc/review", { ids: [id] });
+        toast("审计模型复核完成：" + oocResultText(res.results && res.results[0]));
+        await oocReload();
+      },
+    });
     return;
   }
   if (act === "preview") {
-    const res = await api("/maintenance/ooc/archives/rewrite", {
-      apply: false,
-      id: item.id,
+    oocAskConfirm({
+      title: "调用压缩模型生成改写预览？",
+      sub: "只生成预览，不会写入记忆；会调用一次压缩模型，可能产生费用。",
+      body:
+        '<div class="line"><b>原摘要</b><span>' +
+        esc(item.summary) +
+        "</span></div>" +
+        '<div class="ooc-confirm-note">生成后会显示原摘要与改写后的对比，你确认后才会写入。</div>',
+      okText: "确认生成预览",
+      onOk: async () => {
+        const res = await api("/maintenance/ooc/archives/rewrite", {
+          apply: false,
+          id: item.id,
+        });
+        if (!res.id || res.new === res.old) {
+          toast("模型判定这条摘要无需改动");
+          return;
+        }
+        oocState.previews[id] = { old: res.old || "", new: res.new || "" };
+        oocRenderDetail();
+        toast("已生成改写预览，确认后才会写入");
+      },
     });
-    if (!res.id) {
-      toast("这条摘要不需要重写");
-      return;
-    }
-    oocState.previews[id] = { old: res.old || "", new: res.new || "" };
-    oocRenderDetail();
-    toast("已生成改写预览，确认后才会写入");
     return;
   }
   if (act === "apply") {
     const preview = oocState.previews[id];
     if (!preview) return toast("请先生成改写预览");
-    const res = await api("/maintenance/ooc/archives/rewrite", {
-      apply: true,
-      id,
-      summary: preview.new,
+    oocAskConfirm({
+      title: "确认写入改写后的摘要？",
+      sub: "只删除失态句，其余信息保持不变；旧摘要会留版本可恢复。",
+      body:
+        '<div class="line"><b>原摘要</b><span>' +
+        esc(preview.old) +
+        "</span></div>" +
+        '<div class="line"><b>改写后</b><span>' +
+        esc(preview.new) +
+        "</span></div>" +
+        '<div class="ooc-confirm-note">确认后写入摘要并同步父级存档；旧版本可在记录历史中恢复。</div>',
+      okText: "确认写入",
+      onOk: async () => {
+        const res = await api("/maintenance/ooc/archives/rewrite", {
+          apply: true,
+          id,
+          summary: preview.new,
+        });
+        toast(res.changed ? "已写入改写后的摘要（旧版本可恢复）" : "摘要没有变化");
+        oocState.selected.delete(id);
+        await oocReload();
+      },
     });
-    toast(res.changed ? "已写入改写后的摘要（旧版本可恢复）" : "摘要没有变化");
-    oocState.selected.delete(id);
-    await oocReload();
   }
 }
 function oocConfirmLines(chosen) {
@@ -3794,7 +3842,7 @@ function oocConfirmLines(chosen) {
   if (counts.bad) lines.push('<div class="line"><b>' + counts.bad + " 条确定失态</b><span>移入回收站（可还原）</span></div>");
   if (counts.pure) lines.push('<div class="line"><b>' + counts.pure + " 条纯失态摘要</b><span>移入回收站（可还原）</span></div>");
   if (counts.gray) lines.push('<div class="line"><b>' + counts.gray + " 条灰区</b><span>调用审计模型逐条复核：可能保留、纠正或撤回，不会直接删除</span></div>");
-  if (counts.mixed) lines.push('<div class="line"><b>' + counts.mixed + " 条混合摘要</b><span>调用压缩模型逐条生成改写并写入（旧版本可恢复）</span></div>");
+  if (counts.mixed) lines.push('<div class="line"><b>' + counts.mixed + " 条混合摘要</b><span>调用压缩模型逐条生成改写预览（不写入）；预览后再确认写入（旧版本可恢复）</span></div>");
   return lines.join("") + '<div class="ooc-confirm-note">处理后会显示每条结果；所有改动都会留版本或进入回收站，可随时还原。永久记忆和锁定记忆不会被处理。</div>';
 }
 async function oocProcessSelected() {
@@ -3804,31 +3852,85 @@ async function oocProcessSelected() {
   if (!chosen.length) return;
   $("#oocConfirm").classList.remove("show");
   const summary = { trash: 0, review: 0, rewrite: 0, failed: 0 };
+  const pendingMixed = [];
   for (const item of chosen) {
     try {
       if (item.tier === "bad" || item.tier === "pure") {
         await oocTrash(item);
         summary.trash += 1;
+        oocState.selected.delete(item.id);
       } else if (item.tier === "gray") {
         await api("/maintenance/ooc/review", { ids: [item.id] });
         summary.review += 1;
+        oocState.selected.delete(item.id);
       } else if (item.tier === "mixed") {
         const preview = await api("/maintenance/ooc/archives/rewrite", {
           apply: false,
           id: item.id,
         });
         if (preview.id && preview.new && preview.new !== preview.old) {
-          await api("/maintenance/ooc/archives/rewrite", {
-            apply: true,
-            id: item.id,
-            summary: preview.new,
-          });
+          oocState.previews[item.id] = {
+            old: preview.old || "",
+            new: preview.new || "",
+          };
+          pendingMixed.push({ item, preview });
+        } else {
+          summary.rewrite += 1;
+          oocState.selected.delete(item.id);
         }
-        summary.rewrite += 1;
       }
     } catch (e) {
       summary.failed += 1;
     }
+  }
+  if (pendingMixed.length) {
+    const lines = pendingMixed
+      .map(
+        (x) =>
+          '<div class="line"><b>' +
+          esc(x.item.summary.slice(0, 24)) +
+          "</b><span>" +
+          esc(x.preview.new) +
+          "</span></div>",
+      )
+      .join("");
+    oocAskConfirm({
+      title: "预览已生成，确认写入 " + pendingMixed.length + " 条改写后的摘要？",
+      sub: "上一步只生成预览，没有写入；确认后才会写入并保留旧版本。",
+      body:
+        lines +
+        '<div class="ooc-confirm-note">确认写入后旧摘要可在记录历史中恢复，父级存档会同步更新。</div>',
+      okText: "确认写入",
+      onOk: async () => {
+        for (const x of pendingMixed) {
+          try {
+            await api("/maintenance/ooc/archives/rewrite", {
+              apply: true,
+              id: x.item.id,
+              summary: x.preview.new,
+            });
+            summary.rewrite += 1;
+            oocState.selected.delete(x.item.id);
+          } catch (e) {
+            summary.failed += 1;
+          }
+        }
+        oocState.selected.clear();
+        await oocReload();
+        toast(
+          "已处理 " +
+            (summary.trash + summary.review + summary.rewrite) +
+            " 条：移入回收站 " +
+            summary.trash +
+            " · 审计复核 " +
+            summary.review +
+            " · 摘要重写 " +
+            summary.rewrite +
+            (summary.failed ? " · 失败 " + summary.failed : ""),
+        );
+      },
+    });
+    return;
   }
   oocState.selected.clear();
   await oocReload();
@@ -3859,11 +3961,25 @@ $("#oocBatchOne").onclick = () => {
     .map((id) => oocState.items.find((x) => x.id === id))
     .filter(Boolean);
   if (!chosen.length) return toast("先勾选条目");
-  $("#oocConfirmBody").innerHTML = oocConfirmLines(chosen);
-  $("#oocConfirm").classList.add("show");
+  oocAskConfirm({
+    title: "确认处理所选条目？",
+    sub: "所有改动都会留下版本或进入回收站，可随时还原。",
+    body: oocConfirmLines(chosen),
+    okText: "确认处理",
+    onOk: oocProcessSelected,
+  });
 };
-$("#oocConfirmCancel").onclick = () => $("#oocConfirm").classList.remove("show");
-$("#oocConfirmOk").onclick = () => guard(() => oocProcessSelected());
+$("#oocConfirmCancel").onclick = () => {
+  oocConfirmAction = null;
+  $("#oocConfirm").classList.remove("show");
+};
+$("#oocConfirmOk").onclick = () =>
+  guard(async () => {
+    const action = oocConfirmAction;
+    oocConfirmAction = null;
+    $("#oocConfirm").classList.remove("show");
+    if (action) await action();
+  });
 $("#oocScan").onclick = () => guard(() => oocOpen("all"));
 $("#oocClean").onclick = () => guard(() => oocOpen("bad"));
 $("#oocReview").onclick = () => guard(() => oocOpen("gray"));
