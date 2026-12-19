@@ -3989,13 +3989,10 @@ class Store:
                 sid = self._dm_sid_for_user(source_id)
                 if sid:
                     ids.append(sid)
-            counts = self._identity_counts(db, "session" if kind == "session" else "user", ids)
             if kind == "user":
-                counts = self._identity_counts(db, "user", [source_id])
-                sids = [x for x in ids if x != source_id]
-                if sids:
-                    extra = self._identity_counts(db, "session", sids)
-                    counts = {k: counts[k] + extra.get(k, 0) for k in counts}
+                counts = self._identity_counts(db, "user", ids)
+            else:
+                counts = self._identity_counts(db, "session", ids)
             counts["target_exists"] = bool(target_exists)
             rev = db.execute("SELECT value FROM meta WHERE key='revision'").fetchone()[0]
         raw = dump({"mode": mode, "kind": kind, "source": source_id,
