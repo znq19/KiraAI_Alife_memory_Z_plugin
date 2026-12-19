@@ -479,6 +479,16 @@
         <button id="lookupName">从聊天平台更新</button
         ><button id="saveName" class="primary">保存称呼</button>
       </div>
+      <div id="selfAccountsSection" class="hide">
+        <hr />
+        <h3>机器人账号（同一机器人）</h3>
+        <p class="muted">机器人自己的多个平台账号（换号、停用、多平台）都算同一个自己；旧账号保留历史，旧记录仍识别为机器人自己说过的话。</p>
+        <div id="selfAccountList"></div>
+        <div class="row">
+          <input id="selfAccountInput" placeholder="输入机器人账号 ID（如 qq:123456）" />
+          <button id="selfAccountAdd">添加机器人账号</button>
+        </div>
+      </div>
       <div id="identitySections">
         <hr />
         <h3 id="identityLinkTitle">关联账号（同一个人，多个号）</h3>

@@ -3404,10 +3404,60 @@ async function identityRefreshMigrations() {
     box.innerHTML = '<p class="muted">迁移记录读取失败</p>';
   }
 }
+async function identityRefreshSelfAccounts() {
+  const box = $("#selfAccountList");
+  try {
+    const data = await api("/identity/self-accounts");
+    const rows = data.accounts || [];
+    if (!rows.length) {
+      box.innerHTML = '<p class="muted">尚未登记机器人账号（收到消息后会自动登记当前 self_id）。</p>';
+      return;
+    }
+    box.innerHTML = rows.map((a) => {
+      const current = a.account_id === data.current ? ' <span class="tag">当前</span>' : "";
+      const status = a.status === "inactive" ? "已停用" : "启用";
+      return `<div class="task"><strong>${identityEsc(a.account_id)}</strong>${current}` +
+        ` <span class="muted">${identityEsc(status)} · ${identityEsc(a.source || "")}</span>` +
+        `<button data-self-toggle="${identityEsc(a.account_id)}" data-status="${identityEsc(a.status)}">` +
+        `${a.status === "inactive" ? "恢复" : "停用"}</button></div>`;
+    }).join("");
+    $$("#selfAccountList [data-self-toggle]").forEach((b) => {
+      b.onclick = () => guard(async () => {
+        const action = b.dataset.status === "inactive" ? "activate" : "deactivate";
+        await api("/identity/self-accounts", { account_id: b.dataset.selfToggle, action });
+        toast(action === "activate" ? "已恢复机器人账号" : "已停用机器人账号（旧记录仍识别为自己）");
+        await identityRefreshSelfAccounts();
+      });
+    });
+  } catch (e) {
+    box.innerHTML = '<p class="muted">机器人账号读取失败</p>';
+  }
+}
+$("#selfAccountAdd").onclick = () => guard(async () => {
+  const value = $("#selfAccountInput").value.trim();
+  if (!value) return toast("请输入机器人账号 ID");
+  try {
+    await api("/identity/self-accounts", { account_id: value, action: "add" });
+    $("#selfAccountInput").value = "";
+    toast("已添加机器人账号");
+    await identityRefreshSelfAccounts();
+  } catch (e) {
+    toast(e.message);
+  }
+});
 async function identityLoad(n) {
   identityCurrent = n;
   const sections = $("#identitySections");
-  if (n.id === "self" || n.id === "legacy:self" || n.id === "global" || n.id === "unscoped") {
+  const selfBox = $("#selfAccountsSection");
+  const isSelf = n.id === "self" || n.id === "legacy:self";
+  if (isSelf) {
+    sections.classList.add("hide");
+    selfBox.classList.remove("hide");
+    await identityRefreshSelfAccounts();
+    return;
+  }
+  selfBox.classList.add("hide");
+  if (n.id === "global" || n.id === "unscoped") {
     sections.classList.add("hide");
     return;
   }

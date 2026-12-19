@@ -71,6 +71,7 @@ from .contracts import (
     IdentityUnlink,
     IdentityMigrate,
     IdentityUndo,
+    SelfAccountEdit,
     OocCleanup,
     OocReview,
     ArchiveCleanup,
@@ -1315,6 +1316,11 @@ class AlifeMemoryPlugin(BasePlugin):
         self.store = Store(Path(data_dir) / "alife-v2.sqlite3")
         await self.store.call("initialize")
         try:
+            # v2.26.0：登记当前 self_id 与历史 assistant 记录的发言人账号（幂等）
+            await self.store.call("backfill_self_accounts")
+        except Exception as exc:
+            logger.warning("[记忆·Z] 机器人账号历史登记跳过：%s", exc)
+        try:
             # v2.13.0 之前拼接出来的事实没有待重做标记，这里回填一次（幂等）
             # v2.18.19：存量工具步补标 ✗（升级前入库的没标记 ✓ 不补的话过滤不到 ✓）
             tool_marked = await self.store.call("backfill_tool_steps")
@@ -1753,9 +1759,12 @@ class AlifeMemoryPlugin(BasePlugin):
         intent = any(word in (query or "") for word in NEIGHBOR_INTENT_WORDS)
         existing = {f.get("id") for f in facts if f.get("id")}
         seen = set(self.seen_window.get(recall_key).get("facts") or ())
+        _self_ids = (
+            {self_id} if isinstance(self_id, str) and self_id else set(self_id or ())
+        )
         excluded = {
             str(value)
-            for value in [*users, *subjects, sid, self_id, identity.SELF, identity.SELF_ID]
+            for value in [*users, *subjects, sid, *_self_ids, identity.SELF, identity.SELF_ID]
             if value
         }
         # 关系里可能存名字（不是 id）；参与者/已点名者的名字同样排除，
@@ -1764,7 +1773,7 @@ class AlifeMemoryPlugin(BasePlugin):
         try:
             excluded_rows = await self.store.call(
                 "entities",
-                ids=[value for value in [*users, *subjects, self_id] if value],
+                ids=[value for value in [*users, *subjects, *_self_ids] if value],
                 limit=20,
             )
             excluded_names = {
@@ -1776,7 +1785,7 @@ class AlifeMemoryPlugin(BasePlugin):
         for entity_id in list(subjects)[:2]:
             entity_id = str(entity_id or "")
             if (not entity_id or entity_id in users
-                    or entity_id == sid or entity_id == self_id):
+                    or entity_id == sid or entity_id in _self_ids):
                 continue
             tokens, entity_name, kind = await self._entity_profile_tokens(entity_id)
             if kind in ("session", "group"):
@@ -3473,6 +3482,7 @@ class AlifeMemoryPlugin(BasePlugin):
                 "canonicalize_identity", self.adapter_names()
             )
         sid = event.sid
+        self_ids = await self._self_ids_for(event)
         # v2.18.16：工具步算同一轮 ✓
         # v2.18.19：改成**局部变量**并一路传参 ✗（实例属性会在并发请求间互相覆盖 ✓）
         turn_key = self.rotation_turn_key(req)
@@ -3633,7 +3643,7 @@ class AlifeMemoryPlugin(BasePlugin):
                     #   判据与 self_only_last 是**同一个函数** ✓（一处定义 ✓ 永不走偏 ✓）
                     and not low_value_self(
                         x,
-                        getattr(event, "self_id", ""),
+                        self_ids,
                         self._self_drop_max(),
                     )
                 ]
@@ -3837,7 +3847,7 @@ class AlifeMemoryPlugin(BasePlugin):
             if _extra_n > 0:
                 normal_facts.extend(await self.common_compensate_facts(
                     sid, query, users, cfg, list(_all_fact_ids), _extra_n,
-                    keep_names, getattr(event, "self_id", ""),
+                    keep_names, self_ids,
                 ))
         facts = normal_facts + common_facts
         while len(dump(related)) > cfg.context_chars // 4 and related:
@@ -3849,7 +3859,7 @@ class AlifeMemoryPlugin(BasePlugin):
             try:
                 neighbors, neighbor_rows = await self.profile_neighbors(
                     sid, subjects, users, facts, query, recall_key, cfg,
-                    keep_names, getattr(event, "self_id", "")
+                    keep_names, self_ids
                 )
             except Exception:
                 logger.debug("[记忆·Z] 相关人物召回跳过", exc_info=True)
@@ -4095,7 +4105,7 @@ class AlifeMemoryPlugin(BasePlugin):
                 _packed = pack_facts(
                     _rows, sid, short=fact_shorts.get, view=_fact_view,
                     codes=fact_shorts,
-                    self_id=getattr(event, "self_id", ""),
+                    self_id=self_ids,
                     self_drop_max=self._self_drop_max(),
                 )
                 if _packed:
@@ -4115,7 +4125,7 @@ class AlifeMemoryPlugin(BasePlugin):
             view=_fact_view,
             codes=fact_shorts,
             # v2.18.9 回声防线：让渲染器能给"来源是助手自己"的事实打 self ✓
-            self_id=getattr(event, "self_id", ""),
+            self_id=self_ids,
             # ★ 2026-10-10：自我认知事实的重要度门槛（默认 6 / 0=关）—— 低价值 bot 自述不进召回
             self_drop_max=self._self_drop_max(),
                     ),
@@ -5560,6 +5570,7 @@ class AlifeMemoryPlugin(BasePlugin):
             return self.recall_result(event, {"ok": False, "error": "memory_paused"})
         if type(offset) != int or offset < 0:
             return self.recall_result(event, {"ok": False, "error": "invalid_offset"})
+        self_ids = await self._self_ids_for(event)
         key = (
             self.session_key(event.sid),
             tuple(user_ids(event)),
@@ -5626,7 +5637,7 @@ class AlifeMemoryPlugin(BasePlugin):
                         [v for r in rows for v in (r.get("subject"),)]
                     ),
                     # v2.18.9 回声防线：与感知块一致 ✓
-                    self_id=getattr(event, "self_id", ""),
+                    self_id=self_ids,
                     # ★ 2026-10-10：自我认知事实的重要度门槛（默认 6 / 0=关）—— 低价值 bot 自述不进召回
                     self_drop_max=self._self_drop_max(),
                                     ),
@@ -6168,6 +6179,19 @@ class AlifeMemoryPlugin(BasePlugin):
         except Exception:
             return ""
 
+    async def _self_ids_for(self, event=None):
+        """当前机器人自己的全部平台账号（含历史/停用账号）。"""
+        try:
+            ids = set(await self.store.call("self_account_ids"))
+        except Exception:
+            ids = set()
+        current = str(getattr(event, "self_id", "") or "") if event is not None else ""
+        if not current:
+            current = self._self_id_from(None)
+        if current:
+            ids.add(current)
+        return ids
+
     async def _migrate_self_fact_settings(self):
         """存量配置**一次性**迁移（★ 只动"自我认知"这两个键 ✓ 别的一律不碰 ✓）
 
@@ -6288,6 +6312,7 @@ class AlifeMemoryPlugin(BasePlugin):
             return
         self._self_id = sid
         try:
+            await self.store.call("register_self_account", sid, source="event")
             if str(self.store.get_state("self_id", "") or "") != sid:
                 await self.store.call("set_state", "self_id", sid)
             # ★ 2026-10-11：存量升级的**一次性迁移** ✓
@@ -6816,7 +6841,7 @@ class AlifeMemoryPlugin(BasePlugin):
         # ★ 2026-10-11 修正：self_id 只能来自**事件里记下的真值**（含持久化读回 ✓）
         #   绝不"推断" ✗ —— 之前用 users[0] 推断，结果把**用户**当成了机器人自己 ✗✗
         #   （用户实测：周武说的话被标成「自我 / 不参与召回」✗）
-        self_id = self._self_id_from(None)
+        self_ids = await self._self_ids_for()
         drop_max = self._self_drop_max()
         try:
             rows = await self.store.call("attach_evidence", rows)
@@ -6830,8 +6855,10 @@ class AlifeMemoryPlugin(BasePlugin):
                 "edit_history": history.get(f["id"], []),
                 # ★ 2026-10-11：让"这条会不会被自我门槛挡下"在卡片上**一眼可见** ✓
                 #   （判据就是召回路径那个 low_value_self ✓ 不另写一份逻辑 ✗）
-                "self_fact": bool(self_id and str(f.get("src_user") or "") == self_id),
-                "recall_filtered": low_value_self(f, self_id, drop_max),
+                "self_fact": bool(
+                    f.get("src_user") and str(f.get("src_user")) in self_ids
+                ),
+                "recall_filtered": low_value_self(f, self_ids, drop_max),
                 "self_threshold": drop_max,
             }
             for f in rows
@@ -7226,6 +7253,39 @@ class AlifeMemoryPlugin(BasePlugin):
                 for m in members
             ],
         }
+
+    @register.api(method="GET", path="/identity/self-accounts", auth=True)
+    async def api_self_accounts(self):
+        current = self._self_id_from(None)
+        rows = await self.store.call("self_accounts_list")
+        return {"ok": True, "current": current, "accounts": rows}
+
+    @register.api(method="POST", path="/identity/self-accounts", auth=True)
+    async def api_self_account_edit(self, request: Request):
+        value = await self.body(request, SelfAccountEdit)
+        account = str(value.account_id or "").strip()
+        if not account or account in ("self", "global", "unscoped"):
+            raise HTTPException(422, "invalid account id")
+        adapter, number, _session = identity.split_adapter(account)
+        if not adapter or not number:
+            raise HTTPException(422, "账号格式不正确")
+        try:
+            if value.action == "add":
+                await self.store.call(
+                    "register_self_account", account, value.label, "manual"
+                )
+            else:
+                await self.store.call(
+                    "set_self_account_status", account,
+                    "inactive" if value.action == "deactivate" else "active",
+                )
+            return {
+                "ok": True,
+                "current": self._self_id_from(None),
+                "accounts": await self.store.call("self_accounts_list"),
+            }
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @register.api(method="POST", path="/identity/link", auth=True)
     async def api_identity_link(self, request: Request):

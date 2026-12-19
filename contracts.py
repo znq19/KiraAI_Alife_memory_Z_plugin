@@ -370,6 +370,12 @@ class IdentityMigrate(Strict):
     plan_hash: str = ""
 
 
+class SelfAccountEdit(Strict):
+    account_id: Short
+    action: Literal["add", "deactivate", "activate"] = "add"
+    label: str = ""
+
+
 class IdentityUndo(Strict):
     migration_id: Short
 

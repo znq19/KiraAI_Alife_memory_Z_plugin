@@ -424,6 +424,13 @@ class Store:
               migration_id TEXT NOT NULL, table_name TEXT NOT NULL, row_id TEXT NOT NULL,
               before_json TEXT NOT NULL, after_hash TEXT NOT NULL,
               PRIMARY KEY(migration_id, table_name, row_id));
+            CREATE TABLE IF NOT EXISTS self_accounts (
+              account_id TEXT PRIMARY KEY,
+              label TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'active',
+              source TEXT NOT NULL DEFAULT 'event',
+              created REAL NOT NULL,
+              updated REAL NOT NULL);
             """)
 
             # ★ 2026-09-18 性能审计：压缩预检 `compress_probe` 的**覆盖索引** ✓
@@ -1438,6 +1445,98 @@ class Store:
                 (text,),
             ).fetchone()
         return row is not None
+
+    # ── 机器人自己的平台账号（v2.26.0）──────────────────────────
+    def self_account_ids(self):
+        """所有已知的机器人平台账号（含已停用/历史账号）。"""
+        cached = self._group_cache.get(("self_accounts",))
+        if cached is not None:
+            return list(cached)
+        with self.connect() as db:
+            ids = tuple(
+                r[0] for r in db.execute(
+                    "SELECT account_id FROM self_accounts ORDER BY created,account_id"
+                )
+            )
+        self._group_cache[("self_accounts",)] = ids
+        return list(ids)
+
+    def self_accounts_list(self):
+        with self.connect() as db:
+            rows = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT account_id,label,status,source,created,updated"
+                    " FROM self_accounts ORDER BY created,account_id"
+                )
+            ]
+        return rows
+
+    def register_self_account(self, account_id, label="", source="event"):
+        account_id = str(account_id or "").strip()
+        if not account_id or account_id in ("self", "global", "unscoped"):
+            return False
+        now = time.time()
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT label FROM self_accounts WHERE account_id=?", (account_id,)
+            ).fetchone()
+            if row:
+                if str(label or "").strip() and str(row["label"] or "") != str(label).strip():
+                    db.execute(
+                        "UPDATE self_accounts SET label=?,updated=? WHERE account_id=?",
+                        (str(label).strip(), now, account_id),
+                    )
+                    self.bump(db)
+                return False
+            db.execute(
+                "INSERT INTO self_accounts(account_id,label,status,source,created,updated)"
+                " VALUES (?,?, 'active', ?,?,?)",
+                (account_id, str(label or ""), str(source or "event"), now, now),
+            )
+            self.bump(db)
+        return True
+
+    def set_self_account_status(self, account_id, status):
+        account_id = str(account_id or "").strip()
+        status = str(status or "").strip()
+        if status not in ("active", "inactive"):
+            raise ValueError("invalid self account status")
+        with self.connect() as db:
+            cur = db.execute(
+                "UPDATE self_accounts SET status=?,updated=? WHERE account_id=? AND status<>?",
+                (status, time.time(), account_id, status),
+            )
+            if cur.rowcount:
+                self.bump(db)
+            return bool(cur.rowcount)
+
+    def backfill_self_accounts(self, current=""):
+        """登记当前 self_id + 历史 assistant 记录的 speaker_id（幂等）。"""
+        now = time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            ids = set()
+            if str(current or "").strip():
+                ids.add(str(current).strip())
+            for r in db.execute(
+                "SELECT value FROM state WHERE key='self_id' AND value<>''"
+            ):
+                ids.add(str(r[0]).strip())
+            for r in db.execute(
+                "SELECT DISTINCT speaker_id FROM records WHERE role='assistant'"
+                " AND speaker_id IS NOT NULL AND speaker_id<>''"
+            ):
+                ids.add(str(r[0]).strip())
+            for account_id in sorted(x for x in ids if x):
+                db.execute(
+                    "INSERT OR IGNORE INTO self_accounts"
+                    "(account_id,label,status,source,created,updated)"
+                    " VALUES (?,?, 'active', 'startup', ?,?)",
+                    (account_id, "", now, now),
+                )
+            self.bump(db)
+            return len(ids)
 
     # ── 身份/会话关联（v2.26.0）──────────────────────────────────
     def _identity_links_exist(self):
