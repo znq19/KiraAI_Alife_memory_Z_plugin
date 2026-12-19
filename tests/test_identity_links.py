@@ -124,11 +124,11 @@ class TestMigration(Base):
         assert self.store.resolve_alias("qq:dm:old") == "wx:dm:new"
         rows = self.store.facts("wx:dm:new", global_scope=True, users=["wx:new"])
         assert rows and all(r["subject"] == "wx:new" for r in rows)
-        # 再迁移后旧号收到新消息会落到目标
-        self.record("qq:dm:old", ["qq:old"], "qq:old", "旧号后续", 3)
-        assert self.store.active("wx:dm:new")
         undone = self.store.identity_migration_undo(res["migration_id"])
         assert undone["ok"]
         assert self.store.resolve_alias("qq:old") == "qq:old"
         rows = self.store.facts("qq:dm:old", global_scope=True, users=["qq:old"])
         assert rows and all(r["subject"] == "qq:old" for r in rows)
+        # 撤销后旧号继续正常记录
+        self.record("qq:dm:old", ["qq:old"], "qq:old", "旧号后续", 3)
+        assert self.store.active("qq:dm:old")

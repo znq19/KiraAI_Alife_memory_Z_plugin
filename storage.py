@@ -4278,6 +4278,45 @@ class Store:
                 h = self._row_hash(cur) if cur is not None else "null"
                 if r["after_hash"] and h != r["after_hash"]:
                     raise ValueError("迁移涉及的部分数据已被修改，无法撤销")
+            # 目标实体是本次新建时：迁移后若又产生了引用它的新数据，
+            # 撤销会删除目标并留下孤儿记录/事实 → 整次拒绝。
+            created_entities = {
+                r["row_id"] for r in rows
+                if r["table_name"] == "entities" and r["before_json"] == "null"
+            }
+            if created_entities:
+                target = str(mig["target_id"] or "")
+                target_sid = (
+                    self._dm_sid_for_user(target)
+                    if mig["kind"] == "user" else target
+                )
+                known_records = {
+                    r["row_id"] for r in rows if r["table_name"] == "records"
+                }
+                known_facts = {
+                    r["row_id"] for r in rows if r["table_name"] == "facts"
+                }
+                if target in created_entities or target_sid in created_entities:
+                    extra_records = [
+                        row[0] for row in db.execute(
+                            "SELECT id FROM records WHERE "
+                            "(sid=? OR sid=? OR speaker_id=? OR EXISTS "
+                            "(SELECT 1 FROM json_each(records.users) WHERE value=?))"
+                            " AND id NOT IN (SELECT value FROM json_each(?))",
+                            (target, target_sid, target, target,
+                             dump(sorted(known_records))),
+                        ).fetchall()
+                    ]
+                    extra_facts = [
+                        row[0] for row in db.execute(
+                            "SELECT id FROM facts WHERE (subject=? OR sid=? OR sid=?)"
+                            " AND id NOT IN (SELECT value FROM json_each(?))",
+                            (target, target, target_sid,
+                             dump(sorted(known_facts))),
+                        ).fetchall()
+                    ]
+                    if extra_records or extra_facts:
+                        raise ValueError("迁移后产生了新数据，无法撤销")
             # 恢复
             for r in rows:
                 table = r["table_name"]
