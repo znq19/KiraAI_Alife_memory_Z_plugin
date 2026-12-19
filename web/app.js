@@ -3334,6 +3334,190 @@ async function loadNames() {
   $("#namePrev").disabled = nameOffset === 0;
   $("#nameNext").disabled = rows.length < 100;
 }
+let identityCurrent = null;
+let identityPreviewAction = null;
+function identityEsc(value) {
+  return esc(String(value == null ? "" : value));
+}
+function identityAsk(title, body, okText, action) {
+  $("#identityPreviewTitle").textContent = title;
+  $("#identityPreviewBody").innerHTML = body;
+  $("#identityPreviewOk").textContent = okText || "确认";
+  identityPreviewAction = action || null;
+  const dlg = $("#identityPreview");
+  if (!dlg.open) dlg.showModal();
+}
+async function identityRefreshLinked() {
+  const n = identityCurrent;
+  if (!n) return;
+  const box = $("#identityLinked");
+  const data = await api("/identity/groups?entity_id=" + encodeURIComponent(n.id));
+  const linked = (data.group || []).filter((x) => x !== n.id);
+  if (!linked.length) {
+    box.innerHTML = '<p class="muted">尚未关联其他' + (n.kind === "session" ? "群聊会话" : "账号") + "。</p>";
+    return;
+  }
+  box.innerHTML =
+    '<div class="muted">已关联：</div><div class="row">' +
+    linked.map((x) => `<span class="tag">${identityEsc(x)} <button data-unlink="${identityEsc(x)}">解除关联</button></span>`).join(" ") +
+    "</div>";
+  $$("#identityLinked [data-unlink]").forEach((b) => {
+    b.onclick = () => guard(async () => {
+      if (!confirm("解除关联？\\n\\n解除后各自恢复独立召回；不会搬动或删除任何数据。")) return;
+      await api("/identity/unlink", { entity_id: b.dataset.unlink });
+      toast("已解除关联");
+      await identityRefreshLinked();
+      await loadNames();
+    });
+  });
+}
+async function identityRefreshMigrations() {
+  const box = $("#identityMigrations");
+  try {
+    const data = await api("/identity/migrations");
+    const rows = data.items || [];
+    if (!rows.length) {
+      box.innerHTML = '<p class="muted">暂无关联或迁移记录。</p>';
+      return;
+    }
+    box.innerHTML = rows.map((m) => (
+      `<div class="task"><strong>${identityEsc(m.mode)} · ${identityEsc(m.kind)}</strong> ` +
+      `<span class="muted">${identityEsc(m.source_id)} → ${identityEsc(m.target_id)}</span>` +
+      (m.undone_at ? ' <span class="muted">（已撤销）</span>' : "") +
+      (m.undone_at ? "" : `<button data-undo="${identityEsc(m.id)}">撤销</button>`) +
+      `</div>`
+    )).join("");
+    $$("#identityMigrations [data-undo]").forEach((b) => {
+      b.onclick = () => guard(async () => {
+        if (!confirm("撤销这次迁移？\\n\\n只有迁移涉及的行都未再被修改时才能撤销；有冲突会整次拒绝。")) return;
+        try {
+          await api("/identity/migrations/undo", { migration_id: b.dataset.undo });
+          toast("已撤销迁移");
+          await identityRefreshMigrations();
+          await loadNames();
+        } catch (e) {
+          toast("无法撤销：" + e.message);
+        }
+      });
+    });
+  } catch (e) {
+    box.innerHTML = '<p class="muted">迁移记录读取失败</p>';
+  }
+}
+async function identityLoad(n) {
+  identityCurrent = n;
+  const isSession = n.kind === "session";
+  $("#identityLinkTitle").textContent = isSession ? "关联群聊会话" : "关联账号（同一个人，多个号）";
+  $("#identityLinkHelp").textContent = isSession
+    ? "把当前群聊会话和其他群聊会话互相关联。关联后各自仍保留独立的原始记录和存档，继续各自记录和压缩；查询与召回时可以互相参考，来源仍标注各自会话。解除关联不会搬动或删除任何数据。"
+    : "把当前账号和其他账号关联为同一个人。关联后各账号仍保留独立实体、称呼和历史，继续各自记录；召回、画像、搜索、事实去重合并按同一个人处理，任何一方聊天都能召回其他账号的记忆。解除关联不会搬动或删除任何数据。";
+  $("#identityTarget").placeholder = isSession
+    ? "输入群聊会话 ID（如 wx:gm:123456），或搜索群名"
+    : "输入账号 ID（如 wx:123456），或搜索名字";
+  $("#identityMigrateTarget").placeholder = isSession
+    ? "输入目标群聊会话 ID（如 wx:gm:123456）"
+    : "输入目标账号 ID（如 wx:123456）";
+  $("#identitySearchResults").innerHTML = "";
+  await identityRefreshLinked();
+  await identityRefreshMigrations();
+}
+function identitySearchTarget() {
+  const n = identityCurrent;
+  const q = $("#identityTarget").value.trim();
+  if (!n || !q) return;
+  return guard(async () => {
+    const rows = await api("/names?query=" + encodeURIComponent(q) + "&offset=0");
+    const box = $("#identitySearchResults");
+    const list = rows.filter((r) => r.id !== n.id).slice(0, 12);
+    box.innerHTML = list.length
+      ? list.map((r) => `<button data-fill="${identityEsc(r.id)}">${identityEsc(r.name || r.id)} · ${identityEsc(r.id)}</button>`).join(" ")
+      : '<p class="muted">没有找到其他账号</p>';
+    $$("#identitySearchResults [data-fill]").forEach((b) => {
+      b.onclick = () => { $("#identityTarget").value = b.dataset.fill; };
+    });
+  });
+}
+function identityLinkPreview() {
+  const n = identityCurrent;
+  const target = $("#identityTarget").value.trim();
+  if (!n || !target) return toast("请先填写要关联的账号 ID");
+  return guard(async () => {
+    let preview;
+    try {
+      preview = await api("/identity/link", {
+        entity_ids: [n.id, target], kind: n.kind, apply: false,
+      });
+    } catch (e) {
+      return toast(e.message);
+    }
+    const counts = preview.counts || {};
+    const body =
+      `<p>将把以下${n.kind === "session" ? "群聊会话" : "账号"}关联为同一个人：</p>` +
+      `<p><strong>${identityEsc(n.id)}</strong> ↔ <strong>${identityEsc(target)}</strong></p>` +
+      `<p>不会搬动记录或事实；仅改变查询、画像、合并时的身份归属。当前涉及记录 ${counts.records || 0} 条、事实 ${counts.facts || 0} 条。</p>` +
+      `<p>操作可随时解除关联；解除后恢复独立召回。</p>`;
+    identityAsk("确认" + (n.kind === "session" ? "关联群聊会话" : "关联账号") + "？", body, "确认关联", async () => {
+      try {
+        await api("/identity/link", {
+          entity_ids: [n.id, target], kind: n.kind, apply: true,
+          plan_hash: preview.plan_hash || "",
+        });
+        toast("已关联（可随时解除）");
+        await identityRefreshLinked();
+        await loadNames();
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+  });
+}
+function identityMigratePreview(mode) {
+  const n = identityCurrent;
+  const target = $(mode === "rename" ? "#identityRenameTarget" : "#identityMigrateTarget").value.trim();
+  if (!n || !target) return toast("请先填写目标 ID");
+  return guard(async () => {
+    let preview;
+    try {
+      preview = await api("/identity/migrate", {
+        source_id: n.id, target_id: target, kind: n.kind, mode,
+        apply: false,
+      });
+    } catch (e) {
+      return toast(e.message);
+    }
+    const c = preview.counts || {};
+    const body =
+      `<p><strong>${identityEsc(n.id)} → ${identityEsc(target)}</strong>（${mode === "rename" ? "修改 ID" : "迁移"}）</p>` +
+      `<p>将迁移：记录 ${c.records || 0} 条、事实 ${c.facts || 0} 条、关系 ${c.facts || 0} 项、名字历史 ${c.names || 0} 条、待处理任务 ${c.jobs || 0} 条、短码 ${c.short_ids || 0} 项。</p>` +
+      `<p>旧${n.kind === "session" ? "群" : "账号"}将停用，只保留别名；迁移前会保存快照，可在“关联与迁移记录”撤销。</p>`;
+    identityAsk(mode === "rename" ? "确认修改账号 ID？" : "确认迁移？", body, "确认" + (mode === "rename" ? "修改" : "迁移"), async () => {
+      try {
+        await api("/identity/migrate", {
+          source_id: n.id, target_id: target, kind: n.kind, mode,
+          apply: true, plan_hash: preview.plan_hash || "",
+        });
+        toast("已完成：" + n.id + " → " + target);
+        $("#nameEditor").close();
+        await loadNames();
+      } catch (e) {
+        toast(e.message);
+      }
+    });
+  });
+}
+$("#identitySearch").onclick = () => identitySearchTarget();
+$("#identityLinkPreview").onclick = () => identityLinkPreview();
+$("#identityMigratePreview").onclick = () => identityMigratePreview("migrate");
+$("#identityRenamePreview").onclick = () => identityMigratePreview("rename");
+$("#identityPreviewCancel").onclick = () => { identityPreviewAction = null; $("#identityPreview").close(); };
+$("#identityPreviewClose").onclick = () => { identityPreviewAction = null; $("#identityPreview").close(); };
+$("#identityPreviewOk").onclick = () => {
+  const action = identityPreviewAction;
+  identityPreviewAction = null;
+  $("#identityPreview").close();
+  if (action) action();
+};
+
 function openName(n) {
   $$(".dialog-error").forEach((e) => e.remove());
   selectedName = n;
@@ -3368,6 +3552,7 @@ function openName(n) {
         })),
   );
   if (!$("#nameEditor").open) $("#nameEditor").showModal();
+  identityLoad(n).catch(() => {});
 }
 $("#searchNames").onclick = () =>
   guard(() => {

@@ -10,7 +10,7 @@
     //     · 不一致 ⇒ 用真实版本强刷一次（同版本只刷一次，避免死循环 ✓）
     (function () {
       var PID = "alife_memory_z";
-      var BAKED = "2.25.4";
+      var BAKED = "2.26.0";
       try {
         var xhr = new XMLHttpRequest();
         xhr.open("GET", "/api/plugin/" + PID + "/status", false);   // 同步：几毫秒，换取"立刻正确"
@@ -49,7 +49,7 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="style.css?v=2.25.4" />
+    <link rel="stylesheet" href="style.css?v=2.26.0" />
   </head>
   <body>
     <div class="ambient" aria-hidden="true">
@@ -460,7 +460,7 @@
     </dialog>
     <dialog id="nameEditor" class="dialog">
       <div class="panel-title">
-        <h2>审校称呼</h2>
+        <h2>审校与迁移</h2>
         <button id="closeName" aria-label="关闭名称编辑">×</button>
       </div>
       <p id="nameIdentity" class="muted"></p>
@@ -478,6 +478,43 @@
       <div class="actions">
         <button id="lookupName">从聊天平台更新</button
         ><button id="saveName" class="primary">保存称呼</button>
+      </div>
+      <div id="identitySections">
+        <hr />
+        <h3 id="identityLinkTitle">关联账号（同一个人，多个号）</h3>
+        <p id="identityLinkHelp" class="muted"></p>
+        <div id="identityLinked"></div>
+        <div class="row">
+          <input id="identityTarget" placeholder="输入账号 ID（如 wx:123456），或搜索名字" />
+          <button id="identitySearch">搜索</button>
+          <button id="identityLinkPreview">预览关联</button>
+        </div>
+        <div id="identitySearchResults"></div>
+        <h3 style="margin-top: 14px">迁移到新账号（旧号停用）</h3>
+        <p class="muted">把旧账号的全部记录、事实、存档、私聊会话、任务和名字历史改到目标；旧账号停用为别名。迁移前可预览，撤销遵循迁移记录。</p>
+        <div class="row">
+          <input id="identityMigrateTarget" placeholder="输入目标账号 ID（如 wx:123456）" />
+          <button id="identityMigratePreview">预览迁移</button>
+        </div>
+        <h3 style="margin-top: 14px">修改账号 ID</h3>
+        <p class="muted">只修正 ID（例如适配器前缀写错）；目标 ID 必须不存在。引用旧 ID 的记录和事实会改到新 ID，旧 ID 保留为别名。</p>
+        <div class="row">
+          <input id="identityRenameTarget" placeholder="输入新账号 ID" />
+          <button id="identityRenamePreview">预览修改</button>
+        </div>
+        <h3 style="margin-top: 14px">关联与迁移记录</h3>
+        <div id="identityMigrations"></div>
+      </div>
+    </dialog>
+    <dialog id="identityPreview" class="dialog">
+      <div class="panel-title">
+        <h2 id="identityPreviewTitle">确认操作？</h2>
+        <button id="identityPreviewClose" aria-label="关闭">×</button>
+      </div>
+      <div id="identityPreviewBody" class="muted"></div>
+      <div class="actions">
+        <button id="identityPreviewCancel">取消</button>
+        <button id="identityPreviewOk" class="primary">确认</button>
       </div>
     </dialog>
     <dialog id="exportDialog" class="dialog">
@@ -610,7 +647,7 @@
     </dialog>
     <div id="toast" class="hide" role="status"></div>
     <script src="/plugin-bridge.js"></script>
-    <script src="graph.js?v=2.25.4"></script>
-    <script src="app.js?v=2.25.4"></script>
+    <script src="graph.js?v=2.26.0"></script>
+    <script src="app.js?v=2.26.0"></script>
   </body>
 </html>

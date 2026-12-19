@@ -2294,7 +2294,8 @@ class Engine:
         return total
 
     @staticmethod
-    def _fact_clusters(rows, threshold, cross_threshold=0.0, jev_route=False):
+    def _fact_clusters(rows, threshold, cross_threshold=0.0, jev_route=False,
+                       group_key=None):
         """Connected components of similar facts sharing the same subject.
 
         同类别用 threshold；跨类别用更保守的 cross_threshold（<=0 表示不跨）。
@@ -2319,10 +2320,14 @@ class Engine:
             if a != b:
                 parent[b] = a
 
+        def _subject_key(row):
+            return group_key(row["subject"]) if group_key else row["subject"]
+
         for index, left in enumerate(rows):
+            left_key = _subject_key(left)
             for right in rows[index + 1 :]:
-                if left["subject"] != right["subject"]:
-                    continue  # 跨主体不合并：合并后归谁是个新问题
+                if left_key != _subject_key(right):
+                    continue  # 跨身份组不合并：合并后归谁是个新问题
                 same_cat = left["category"] == right["category"]
                 limit = threshold if same_cat else cross_threshold
                 if jev_route and same_cat and limit > 0:
@@ -2364,17 +2369,25 @@ class Engine:
             ):
                 pool.setdefault(candidate["id"], candidate)
         pending_ids = {row["id"] for row in pending}
+        _group_keys = {}
+
+        def _gk(subject):
+            if subject not in _group_keys:
+                _group_keys[subject] = self.store.identity_group_key(subject)
+            return _group_keys[subject]
+
         clusters = [
             group
             for group in self._fact_clusters(
                 list(pool.values()),
                 cfg.fact_merge_threshold,
                 # v2.25.0：同主体跨类别也要能被发现（用更保守的 cross 阈值）；
-                # 跨主体依然绝不合并。
+                # 跨身份组依然绝不合并。
                 cross_threshold=cfg.fact_merge_cross_threshold,
-                # C 项：JEV 参与路由时放宽「同类别」的发现门槛（跨类别/跨主体不变）
+                # C 项：JEV 参与路由时放宽「同类别」的发现门槛（跨类别/跨身份组不变）
                 jev_route=bool(getattr(cfg, "jev_enabled", False)
                                and getattr(cfg, "jev_merge", False)),
+                group_key=_gk,
             )
             if pending_ids & {row["id"] for row in group}
         ]

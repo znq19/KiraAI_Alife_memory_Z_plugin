@@ -350,6 +350,30 @@ class OocCleanup(Strict):
     apply: bool = False
 
 
+class IdentityLink(Strict):
+    entity_ids: list[Short] = Field(min_length=2, max_length=64)
+    kind: Literal["user", "session"] = "user"
+    apply: bool = False
+    plan_hash: str = ""
+
+
+class IdentityUnlink(Strict):
+    entity_id: Short
+
+
+class IdentityMigrate(Strict):
+    source_id: Short
+    target_id: Short
+    kind: Literal["user", "session"] = "user"
+    mode: Literal["migrate", "rename"] = "migrate"
+    apply: bool = False
+    plan_hash: str = ""
+
+
+class IdentityUndo(Strict):
+    migration_id: Short
+
+
 class OocReview(Strict):
     """维护面板：灰区事实审计复核；ids 为空=按批处理全部灰区。"""
 
