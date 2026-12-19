@@ -921,6 +921,18 @@ def overlap_hit(text, reply, min_hits=2):
     return False
 
 
+def self_id_set(self_id):
+    """Accept a single account id or an iterable of bot account ids."""
+    if not self_id:
+        return set()
+    if isinstance(self_id, str):
+        return {self_id}
+    try:
+        return {str(x) for x in self_id if x}
+    except TypeError:
+        return {str(self_id)}
+
+
 def bot_facts(facts, current_sid="", short=None, self_id="", session_codes=None):
     """给 Bot 看的精简事实视图：只留判断与追溯必需的字段。
 
@@ -931,6 +943,7 @@ def bot_facts(facts, current_sid="", short=None, self_id="", session_codes=None)
     直接省略——它们在每轮注入里是纯开销。
     """
     view = []
+    _self_ids = self_id_set(self_id)
     for fact in facts:
         # 短键 + 类别短码 + 默认值省略：每轮都发的东西，信封比内容还贵
         item = {
@@ -950,7 +963,7 @@ def bot_facts(facts, current_sid="", short=None, self_id="", session_codes=None)
                 item["from"] = session_codes.get(fact["sid"], fact["sid"])
             if fact.get("src_user"):
                 item["by"] = fact["src_user"]
-        if self_id and fact.get("src_user") == self_id:
+        if fact.get("src_user") in _self_ids:
             # v2.18.9 回声防线：这条事实的**最新来源是助手自己** ✓
             # 模型必须知道"这是我自己说过的话" ✗ 不能当成外部证据 ✓
             item["self"] = 1
@@ -1014,6 +1027,7 @@ FACT_VIEW_FLAT = "flat"
 
 def _grouped_row(fact, codes, current_sid, self_id=""):
     """一条事实 → 位置化行（尾部省略）。"""
+    _self_ids = self_id_set(self_id)
     category = fact.get("category") or ""
     row = [CATEGORY_CODES.get(category, category), str(fact.get("content") or "")]
 
@@ -1049,7 +1063,7 @@ def _grouped_row(fact, codes, current_sid, self_id=""):
         who = "%s@%s" % (speaker, codes.get(room, room)) if speaker else "@" + codes.get(room, room)
     kind = str(fact.get("src_kind") or "")
     if not kind:
-        kind = "assistant" if (self_id and fact.get("src_user") == self_id) else (
+        kind = "assistant" if (fact.get("src_user") in _self_ids) else (
             "user" if speaker else ""
         )
     tag = {"user": "[U]", "assistant": "[A]", "tool": "[T]"}.get(kind, "")
@@ -1059,7 +1073,7 @@ def _grouped_row(fact, codes, current_sid, self_id=""):
 
     # v2.18.9 回声防线：本条事实的**最新来源是助手自己** → 末尾打 self 旗标 ✓
     # 尾部空缺会被下面的循环吞掉 ✗ 所以平时零开销 ✓
-    row.append("self" if (self_id and fact.get("src_user") == self_id) else "")
+    row.append("self" if (fact.get("src_user") in _self_ids) else "")
 
     while row and row[-1] == "":
         row.pop()
@@ -1193,13 +1207,14 @@ def low_value_self(fact, self_id, drop_max_importance):
            这正是"轮换槽要不要也过滤"的答案：**要** ✓）
     取舍：只挡"召回/被动注入" ✓；面板、画像、主动检索**仍能查到** ✓（不丢记忆 ✓）
     """
-    if not drop_max_importance or not self_id:
+    self_ids = self_id_set(self_id)
+    if not drop_max_importance or not self_ids:
         return False
     try:
         imp = int(fact.get("importance") or 5)
     except Exception:
         imp = 5
-    return fact.get("src_user") == self_id and imp <= int(drop_max_importance)
+    return fact.get("src_user") in self_ids and imp <= int(drop_max_importance)
 
 
 def self_only_last(facts, self_id="", drop_max_importance=0):
@@ -1220,11 +1235,12 @@ def self_only_last(facts, self_id="", drop_max_importance=0):
     if drop_max_importance and self_id:
         # ★ 2026-10-10：改调**唯一判据** low_value_self ✓（与轮换池同一函数 ✓ 不会走偏 ✓）
         facts = [f for f in (facts or []) if not low_value_self(f, self_id, drop_max_importance)]
-    if not self_id:
+    self_ids = self_id_set(self_id)
+    if not self_ids:
         return list(facts or [])
     others, selves = [], []
     for fact in (facts or []):
-        (selves if fact.get("src_user") == self_id else others).append(fact)
+        (selves if fact.get("src_user") in self_ids else others).append(fact)
     return others + selves
 
 
