@@ -2294,7 +2294,8 @@ class Engine:
         return total
 
     @staticmethod
-    def _fact_clusters(rows, threshold, cross_threshold=0.0, jev_route=False):
+    def _fact_clusters(rows, threshold, cross_threshold=0.0, jev_route=False,
+                       group_key=None):
         """Connected components of similar facts sharing the same subject.
 
         同类别用 threshold；跨类别用更保守的 cross_threshold（<=0 表示不跨）。
@@ -2319,10 +2320,14 @@ class Engine:
             if a != b:
                 parent[b] = a
 
+        def _subject_key(row):
+            return group_key(row["subject"]) if group_key else row["subject"]
+
         for index, left in enumerate(rows):
+            left_key = _subject_key(left)
             for right in rows[index + 1 :]:
-                if left["subject"] != right["subject"]:
-                    continue  # 跨主体不合并：合并后归谁是个新问题
+                if left_key != _subject_key(right):
+                    continue  # 跨身份组不合并：合并后归谁是个新问题
                 same_cat = left["category"] == right["category"]
                 limit = threshold if same_cat else cross_threshold
                 if jev_route and same_cat and limit > 0:
@@ -2364,17 +2369,25 @@ class Engine:
             ):
                 pool.setdefault(candidate["id"], candidate)
         pending_ids = {row["id"] for row in pending}
+        _group_keys = {}
+
+        def _gk(subject):
+            if subject not in _group_keys:
+                _group_keys[subject] = self.store.identity_group_key(subject)
+            return _group_keys[subject]
+
         clusters = [
             group
             for group in self._fact_clusters(
                 list(pool.values()),
                 cfg.fact_merge_threshold,
                 # v2.25.0：同主体跨类别也要能被发现（用更保守的 cross 阈值）；
-                # 跨主体依然绝不合并。
+                # 跨身份组依然绝不合并。
                 cross_threshold=cfg.fact_merge_cross_threshold,
-                # C 项：JEV 参与路由时放宽「同类别」的发现门槛（跨类别/跨主体不变）
+                # C 项：JEV 参与路由时放宽「同类别」的发现门槛（跨类别/跨身份组不变）
                 jev_route=bool(getattr(cfg, "jev_enabled", False)
                                and getattr(cfg, "jev_merge", False)),
+                group_key=_gk,
             )
             if pending_ids & {row["id"] for row in group}
         ]
@@ -2410,12 +2423,12 @@ class Engine:
             groups_view = []
             for index, group in enumerate(batch, 1):
                 members = sorted(group, key=lambda r: (-r["time"], r["id"]))
+                _subjects = sorted({str(r.get("subject") or "") for r in group})
                 facts_view = []
                 for position, row in enumerate(members, 1):
                     alias = "g%d-%d" % (index, position)
                     group_aliases[alias] = row["id"]
-                    facts_view.append(
-                        {
+                    _fv = {
                             "id": alias,
                             "category": str(row.get("category") or ""),
                             "content": row["content"],
@@ -2423,8 +2436,10 @@ class Engine:
                             "scenario": row["scenario"],
                             "tags": row.get("tags") or [],
                             **tfield("time", full_time(row["time"])),
-                        }
-                    )
+                    }
+                    if len(_subjects) > 1:
+                        _fv["subject"] = str(row.get("subject") or "")
+                    facts_view.append(_fv)
                 evidence, seen = [], set()
                 for row in (group if cfg.fact_merge_evidence else []):
                     for source in row["sources"]:
@@ -2453,6 +2468,7 @@ class Engine:
                 )
                 _group_view = {
                     "subject": group[0]["subject"],
+                    **({"subjects": _subjects} if len(_subjects) > 1 else {}),
                     "facts": facts_view,
                     # 判定依据：这组事实各自的来源原文（有证据才敢「必动作」）
                     "evidence": evidence,
@@ -2533,9 +2549,20 @@ class Engine:
                     str(verdict.get("category") or "").strip()
                     or target["category"]
                 )
+                _sids = {r["sid"] for r in group}
+                _same_session_group = False
+                if len(_sids) > 1:
+                    try:
+                        _first_group = set(
+                            self.store.session_group_ids(next(iter(_sids)))
+                        )
+                        _same_session_group = _sids <= _first_group
+                    except Exception:
+                        _same_session_group = False
                 new_sid = (
                     identity.GLOBAL
-                    if len({r["sid"] for r in group}) > 1
+                    if len(_sids) > 1
+                    and not _same_session_group
                     and cfg.cross_session_merge
                     and _target_cat in self.CROSS_SESSION_CATEGORIES
                     else ""

@@ -170,6 +170,8 @@ def test_every_content_write_bumps_store_revision(tmp_path):
         "setup_search_index", "scrub_capture_text", "finish_capture_scrub",
         "has_active_job", "entity_ids", "entities", "_ensure_entities", "_lexical_sql",
         "initialize", "requeue_running", "set_vector",
+        # 迁移事务内部辅助：由 identity_migrate_apply 统一 bump
+        "_mig_add_before", "_mig_finalize",
     }
     offenders = []
     for node in ast.walk(tree):

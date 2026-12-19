@@ -67,6 +67,10 @@ from .logfmt import provider_log_brief
 from .contracts import (
     HIDDEN_SETTINGS,
     ConfigEdit,
+    IdentityLink,
+    IdentityUnlink,
+    IdentityMigrate,
+    IdentityUndo,
     OocCleanup,
     OocReview,
     ArchiveCleanup,
@@ -450,6 +454,47 @@ def llm_entity_name(entity_id, name):
     return identity.llm_entity_name(entity_id, name)
 
 
+async def identity_group_notes(self, ids):
+    """给主 LLM 的紧凑身份/会话关联说明（只输出相关组，不撑爆预算）。"""
+    try:
+        ids = [str(x).strip() for x in (ids or []) if str(x or "").strip()]
+        if not ids:
+            return []
+        seen = {}
+        groups = await self.store.call("identity_groups_for", ids)
+        for group in groups.values():
+            if len(group) > 1:
+                seen[tuple(sorted(group))] = sorted(group)
+        if not seen:
+            return []
+        rows = await self.store.call(
+            "entities", ids=list({x for g in seen.values() for x in g}),
+            limit=max(1, min(200, sum(len(g) for g in seen.values()))),
+        )
+        kind_of = {r["id"]: r.get("kind", "") for r in rows}
+        names = {r["id"]: (r.get("name") or r.get("id")) for r in rows}
+        notes = []
+        for group in seen.values():
+            kind = kind_of.get(group[0], "")
+            labels = "、".join(
+                "%s(%s)" % (names.get(x, x), x) if names.get(x, x) != x else x
+                for x in group
+            )
+            if kind == "session":
+                notes.append(
+                    "关联会话：%s 是互相关联的群聊会话，可以互相参考记忆；"
+                    "它们仍是不同会话，来源仍用 @ 会话码 标注。" % labels
+                )
+            else:
+                notes.append(
+                    "同人组：%s 是同一个人（多个账号）；事实、画像、召回按同一个人处理，"
+                    "来源账号仍分别保留。" % labels
+                )
+        return notes
+    except Exception:
+        return []
+
+
 def memory_rules(view=None):
     """按事实视图给出规则块：grouped(默认)/flat(回滚) 各自自洽 ✓
 
@@ -493,6 +538,7 @@ def brief(perception):
     # · 表头必须给**码→名字** ✗ 否则事实行里的 `n1`/`n2` 无人能解 ✓（这是语义缺失 ✗ 不只是浪费 ✓）
     session = perception.get("session") or ""
     head = "【记忆%s】%s" % (scope_mark, session if scope_mark else "")
+    _group_notes = list(perception.get("group_notes") or [])
 
     names_map = perception.get("names") or {}
 
@@ -533,6 +579,8 @@ def brief(perception):
         if who:
             head += "｜" + "、".join(str(w) for w in who)
     lines = [head.rstrip("｜")]
+    if _group_notes:
+        lines.extend(str(x) for x in _group_notes)
 
     def _append_facts(raw_facts):
         if raw_facts:
@@ -2299,7 +2347,20 @@ class AlifeMemoryPlugin(BasePlugin):
         return value
 
     # ---- 轮换槽位（v2.15.0）--------------------------------------------------
+    def session_key(self, sid):
+        """轮换/已见窗口用的会话键：关联群聊会话共享同一个 key。"""
+        try:
+            fn = getattr(getattr(self, "store", None), "session_group_ids", None)
+            if callable(fn):
+                ids = fn(sid)
+                if ids and len(ids) > 1:
+                    return "group:" + "|".join(sorted(ids))
+        except Exception:
+            pass
+        return sid
+
     def rotation_state(self, sid):
+        sid = getattr(self, "session_key", lambda value: value)(sid)
         state = self.rotation.get(sid)
         if state is None:
             if len(self.rotation) > 64:  # 有界：丢掉最久没动过的
@@ -2319,7 +2380,8 @@ class AlifeMemoryPlugin(BasePlugin):
 
     def rotation_needs_batch(self, sid, kind="archive"):
         """这个槽位这轮是否需要重新挑一批（否则复用上批 → 省一次候选查询 ✓）。"""
-        holder = self.rotation.get(sid)
+        key = getattr(self, "session_key", lambda value: value)(sid)
+        holder = self.rotation.get(key)
         if not holder:
             return True
         slot = (holder.get("slots") or {}).get(kind)
@@ -2443,7 +2505,8 @@ class AlifeMemoryPlugin(BasePlugin):
 
     async def rotation_feedback(self, sid, reply):
         """看她这轮有没有真的"用上"轮换进来的记忆 → 决定下轮换不换批。"""
-        holder = self.rotation.get(sid)
+        key = getattr(self, "session_key", lambda value: value)(sid)
+        holder = self.rotation.get(key)
         if not holder:
             return
         cfg = self.settings
@@ -2487,7 +2550,8 @@ class AlifeMemoryPlugin(BasePlugin):
         任一处参数不同 ⇒ 键不同 ⇒ 不命中 ⇒ 自动回落实时查询（结果不变 ✓）
         """
         reach = cfg.top_k * (2 if keyword_hit else 1)
-        return ("search", sid, query, tuple(users or ()), cfg.recall_scope, reach * 2, sid,
+        skey = getattr(self, "session_key", lambda value: value)(sid)
+        return ("search", skey, query, tuple(users or ()), cfg.recall_scope, reach * 2, skey,
                 cfg.search_active_only, cfg.cold_after_days, cfg.recall_skip_media,
                 tuple(sorted(prefer.items())))
 
@@ -2825,8 +2889,9 @@ class AlifeMemoryPlugin(BasePlugin):
         到真正注入时这些查询已经命中缓存。
         """
         try:
+            _skey = getattr(self, "session_key", lambda value: value)(sid)
             await asyncio.gather(
-                self.memo(("context", sid, tuple(users or ()), scope),
+                self.memo(("context", _skey, tuple(users or ()), scope),
                           lambda: self.store.call("context", sid, users, scope=scope)),
                 self.memo(
                     ("spaced_names",), lambda: self.store.call("spaced_names")
@@ -3453,13 +3518,13 @@ class AlifeMemoryPlugin(BasePlugin):
             return
         users = user_ids(event)
         query = " ".join(capture_text(text_of(m)) for m in event.messages)
-        recall_key = (sid, tuple(users), cfg.recall_scope)
+        recall_key = (self.session_key(sid), tuple(users), cfg.recall_scope)
         # 这三个查询互不依赖：并行发出，把「串行等待」压成「取最长」。
         # store.call 走线程池，SQLite 连接互不影响。
         started = time.monotonic()
         rows, keep_names, subjects = await asyncio.gather(
             self.memo(
-                ("context", sid, tuple(users), cfg.recall_scope),
+                ("context", self.session_key(sid), tuple(users), cfg.recall_scope),
                 lambda: self.store.call(
                     "context", sid, users, scope=cfg.recall_scope
                 ),
@@ -4106,6 +4171,12 @@ class AlifeMemoryPlugin(BasePlugin):
             perception["names"] = all_names_payload
         else:
             perception.pop("names", None)
+        _note_ids = [n.get("id") for n in all_raw if n.get("id")]
+        _note_ids += [str(f.get("subject") or "") for f in facts if f.get("subject")]
+        _note_ids += [str(r.get("sid") or "") for r in related_rows if r.get("sid")]
+        _group_notes = await identity_group_notes(self, _note_ids)
+        if _group_notes:
+            perception["group_notes"] = _group_notes
         req.system_prompt.append(
             Prompt(
                 memory_rules(getattr(self.settings, "fact_view", None)),
@@ -7120,6 +7191,94 @@ class AlifeMemoryPlugin(BasePlugin):
             "remaining": len(await self.store.call("refreshable_names", 200)),
             "scanned": len(ids[:200]),
         }
+
+    @register.api(method="GET", path="/identity/groups", auth=True)
+    async def api_identity_groups(self, entity_id: str = ""):
+        entity_id = str(entity_id or "").strip()
+        if not entity_id:
+            raise HTTPException(422, "entity_id required")
+        rows = await self.store.call("entities", ids=[entity_id], limit=1)
+        if not rows:
+            raise HTTPException(404, "entity not found")
+        ids = await self.store.call("identity_group_ids", entity_id)
+        members = await self.store.call("entities", ids=ids, limit=len(ids) or 1)
+        return {
+            "ok": True,
+            "entity_id": entity_id,
+            "kind": rows[0].get("kind", ""),
+            "group": ids,
+            "members": [
+                {"id": m["id"], "name": m.get("name", ""), "kind": m.get("kind", "")}
+                for m in members
+            ],
+        }
+
+    @register.api(method="POST", path="/identity/link", auth=True)
+    async def api_identity_link(self, request: Request):
+        value = await self.body(request, IdentityLink)
+        try:
+            preview = await self.store.call(
+                "identity_link_preview", value.kind, value.entity_ids
+            )
+            if not value.apply:
+                return preview
+            if value.plan_hash and value.plan_hash != preview.get("plan_hash"):
+                raise ValueError("plan changed; preview again")
+            gid = await self.store.call(
+                "identity_group_create", value.kind, value.entity_ids,
+                "关联账号" if value.kind == "user" else "关联群聊会话",
+            )
+            # 关联后把成员会话里可能积压的 L0 交给普通压缩队列；
+            # 不跨 sid 合并压缩、不额外调用模型（与现有自动压缩概率一致）。
+            try:
+                if self.runtime_settings().probability:
+                    for sid in await self.store.call(
+                        "session_group_ids", value.entity_ids[0]
+                    ):
+                        await self.engine.enqueue("compress", sid, automatic=True)
+            except Exception:
+                logger.debug("[记忆·Z] 关联后排队压缩失败（不影响关联）", exc_info=True)
+            return {**preview, "ok": True, "group_id": gid, "applied": True}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @register.api(method="POST", path="/identity/unlink", auth=True)
+    async def api_identity_unlink(self, request: Request):
+        value = await self.body(request, IdentityUnlink)
+        changed = await self.store.call("identity_group_remove", value.entity_id)
+        return {"ok": True, "changed": bool(changed)}
+
+    @register.api(method="POST", path="/identity/migrate", auth=True)
+    async def api_identity_migrate(self, request: Request):
+        value = await self.body(request, IdentityMigrate)
+        try:
+            preview = await self.store.call(
+                "identity_migrate_preview",
+                value.source_id, value.target_id, value.kind, value.mode,
+            )
+            if not value.apply:
+                return preview
+            if value.plan_hash and value.plan_hash != preview.get("plan_hash"):
+                raise ValueError("plan changed; preview again")
+            return await self.store.call(
+                "identity_migrate_apply",
+                value.source_id, value.target_id, value.kind, value.mode,
+                value.plan_hash,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
+    @register.api(method="GET", path="/identity/migrations", auth=True)
+    async def api_identity_migrations(self):
+        return {"ok": True, "items": await self.store.call("identity_migrations_list", 50)}
+
+    @register.api(method="POST", path="/identity/migrations/undo", auth=True)
+    async def api_identity_migrate_undo(self, request: Request):
+        value = await self.body(request, IdentityUndo)
+        try:
+            return await self.store.call("identity_migration_undo", value.migration_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @register.api(method="GET", path="/maintenance/ooc/scan", auth=True)
     async def api_ooc_scan(self):

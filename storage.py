@@ -250,6 +250,8 @@ class Store:
         self._scrub_stats = {"changed": 0, "emptied": 0}
         self.path = path
         self._active_cache = {}          # sid -> (取的时刻, 行列表) ✓ 见 active() ✓
+        self._group_cache = {}           # 身份/会话组缓存（写入时由 connect() 清空）
+        self._identity_links = None     # None=未知；False=无组无别名（热路径快退）
 
     async def call(self, method, *args, **kwargs):
         operation = asyncio.create_task(
@@ -290,8 +292,11 @@ class Store:
             try:
                 if db.total_changes != before:
                     self._active_cache.clear()
+                    self._group_cache.clear()
+                    self._identity_links = None
             except Exception:                      # 连接已坏 ⇒ 保险起见全清 ✓
                 self._active_cache.clear()
+                self._group_cache.clear()
             db.close()
 
     def initialize(self):
@@ -399,6 +404,26 @@ class Store:
               name TEXT NOT NULL, source TEXT NOT NULL, context TEXT NOT NULL,
               observed REAL NOT NULL, reason TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS name_entity ON entity_names(entity_id,observed DESC);
+            CREATE TABLE IF NOT EXISTS identity_groups (
+              id TEXT PRIMARY KEY, kind TEXT NOT NULL, created REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS identity_group_members (
+              group_id TEXT NOT NULL, entity_id TEXT NOT NULL, created REAL NOT NULL,
+              PRIMARY KEY(group_id, entity_id));
+            CREATE INDEX IF NOT EXISTS identity_group_entity ON identity_group_members(entity_id);
+            CREATE TABLE IF NOT EXISTS entity_aliases (
+              alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL,
+              kind TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+              created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS entity_alias_canonical ON entity_aliases(canonical_id);
+            CREATE TABLE IF NOT EXISTS identity_migrations (
+              id TEXT PRIMARY KEY, mode TEXT NOT NULL, kind TEXT NOT NULL,
+              source_id TEXT NOT NULL, target_id TEXT NOT NULL,
+              counts TEXT NOT NULL DEFAULT '{}', created REAL NOT NULL,
+              undone_at REAL NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS identity_migration_rows (
+              migration_id TEXT NOT NULL, table_name TEXT NOT NULL, row_id TEXT NOT NULL,
+              before_json TEXT NOT NULL, after_hash TEXT NOT NULL,
+              PRIMARY KEY(migration_id, table_name, row_id));
             """)
 
             # ★ 2026-09-18 性能审计：压缩预检 `compress_probe` 的**覆盖索引** ✓
@@ -869,9 +894,10 @@ class Store:
         cutoff = time.time() - max(0, int(days)) * 86400
         with self.connect() as db:
             row = db.execute(
-                "SELECT 1 FROM records WHERE sid=? AND level=100 AND deleted=0"
-                " AND active=1 AND cold=0 AND (tidy_at=0 OR tidy_at<?) LIMIT 1",
-                (sid, cutoff),
+                "SELECT 1 FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                " AND level=100 AND deleted=0 AND active=1 AND cold=0"
+                " AND (tidy_at=0 OR tidy_at<?) LIMIT 1",
+                (dump(self.session_group_ids(sid) or [sid]), cutoff),
             ).fetchone()
         return bool(row)
 
@@ -1364,6 +1390,7 @@ class Store:
         if not name or len(name) > 500 or any(ord(c) < 32 for c in name):
             return False
         observed = time.time() if observed is None else observed
+        entity_id = self.resolve_alias(entity_id)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute(
@@ -1411,6 +1438,280 @@ class Store:
                 (text,),
             ).fetchone()
         return row is not None
+
+    # ── 身份/会话关联（v2.26.0）──────────────────────────────────
+    def _identity_links_exist(self):
+        if self._identity_links is None:
+            with self.connect() as db:
+                hit = db.execute(
+                    "SELECT 1 FROM identity_group_members LIMIT 1"
+                ).fetchone() or db.execute(
+                    "SELECT 1 FROM entity_aliases LIMIT 1"
+                ).fetchone()
+            self._identity_links = bool(hit)
+        return self._identity_links
+
+    def resolve_alias(self, entity_id, db=None):
+        """跟随迁移别名把旧 ID 解析到 canonical；无别名/环返回原值。"""
+        value = str(entity_id or "").strip()
+        if not value:
+            return value
+        if db is None and not self._identity_links_exist():
+            return value
+        seen = set()
+        while value and value not in seen:
+            seen.add(value)
+            if db is not None:
+                row = db.execute(
+                    "SELECT canonical_id FROM entity_aliases WHERE alias_id=?",
+                    (value,),
+                ).fetchone()
+            else:
+                with self.connect() as conn:
+                    row = conn.execute(
+                        "SELECT canonical_id FROM entity_aliases WHERE alias_id=?",
+                        (value,),
+                    ).fetchone()
+            if not row:
+                break
+            nxt = str(row[0] or "").strip()
+            if not nxt or nxt in seen:
+                break
+            value = nxt
+        return value
+
+    def identity_group_ids(self, entity_id):
+        """同一个人/同一个关联会话组的全部成员（含自身）。"""
+        entity_id = str(entity_id or "").strip()
+        if not entity_id:
+            return []
+        if not self._identity_links_exist():
+            return [entity_id]
+        entity_id = self.resolve_alias(entity_id)
+        cached = self._group_cache.get(("entity", entity_id))
+        if cached is not None:
+            return list(cached)
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT group_id FROM identity_group_members WHERE entity_id=?",
+                (entity_id,),
+            ).fetchone()
+            ids = [entity_id]
+            if row:
+                ids = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT entity_id FROM identity_group_members WHERE group_id=?"
+                        " ORDER BY created,entity_id",
+                        (row["group_id"],),
+                    )
+                ]
+                if entity_id not in ids:
+                    ids.append(entity_id)
+        self._group_cache[("entity", entity_id)] = tuple(ids)
+        return list(ids)
+
+    def identity_group_key(self, entity_id):
+        """用于合并聚类的身份键：组内成员共享 group_id，未归组就是自身。"""
+        entity_id = str(entity_id or "").strip()
+        if not entity_id:
+            return ""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT group_id FROM identity_group_members WHERE entity_id=?",
+                (entity_id,),
+            ).fetchone()
+        return row["group_id"] if row else entity_id
+
+    @staticmethod
+    def _dm_user_id(sid):
+        sid = str(sid or "")
+        marker = ":dm:"
+        idx = sid.find(marker)
+        if idx <= 0:
+            return ""
+        return sid[:idx] + ":" + sid[idx + len(marker):]
+
+    @staticmethod
+    def _dm_sid_for_user(user_id):
+        adapter, sep, uid = str(user_id or "").partition(":")
+        return (adapter + ":dm:" + uid) if sep and uid else ""
+
+    def session_group_ids(self, sid):
+        """群会话关联组的全部 sid；DM 会话按同人组自动推导。"""
+        sid = str(sid or "").strip()
+        if not sid:
+            return []
+        if not self._identity_links_exist():
+            return [sid]
+        sid = self.resolve_alias(sid)
+        cached = self._group_cache.get(("session", sid))
+        if cached is not None:
+            return list(cached)
+        ids = {sid}
+        # 1) 显式群聊会话组
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT group_id FROM identity_group_members WHERE entity_id=?",
+                (sid,),
+            ).fetchone()
+            if row:
+                for item in db.execute(
+                    "SELECT entity_id FROM identity_group_members WHERE group_id=?",
+                    (row["group_id"],),
+                ):
+                    ids.add(item[0])
+        # 2) 私聊会话按同人组自动推导
+        user_id = self._dm_user_id(sid)
+        if user_id:
+            for member in self.identity_group_ids(user_id):
+                dm = self._dm_sid_for_user(member)
+                if dm:
+                    ids.add(dm)
+        out = tuple(sorted(ids))
+        self._group_cache[("session", sid)] = out
+        return list(out)
+
+    def identity_groups_for(self, entity_ids):
+        """批量版 identity_group_ids（主 LLM 注入的组说明用，避免 N 次查询）。"""
+        ids = [str(x).strip() for x in (entity_ids or []) if str(x or "").strip()]
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return {}
+        with self.connect() as db:
+            gids = {}
+            for r in db.execute(
+                "SELECT entity_id, group_id FROM identity_group_members"
+                " WHERE entity_id IN (SELECT value FROM json_each(?))",
+                (dump(ids),),
+            ):
+                gids[r["entity_id"]] = r["group_id"]
+            result = {x: [x] for x in ids}
+            for gid in set(gids.values()):
+                members = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT entity_id FROM identity_group_members WHERE group_id=?"
+                        " ORDER BY created,entity_id",
+                        (gid,),
+                    )
+                ]
+                for x in ids:
+                    if gids.get(x) == gid:
+                        result[x] = members
+            return result
+
+    def expand_users(self, users):
+        out = []
+        for uid in users or ():
+            out.extend(self.identity_group_ids(uid))
+        return sorted(dict.fromkeys(x for x in out if x))
+
+    def identity_group_create(self, kind, entity_ids, reason=""):
+        """把若干实体放进同一组（已有组则合并组）。"""
+        kind = str(kind or "")
+        if kind not in ("user", "session"):
+            raise ValueError("invalid identity group kind")
+        ids = [str(x).strip() for x in entity_ids if str(x or "").strip()]
+        ids = list(dict.fromkeys(ids))
+        if len(ids) < 2:
+            raise ValueError("need at least two entities")
+        if kind == "user":
+            for x in ids:
+                if x in ("self", "global", "unscoped") or x.startswith("legacy:self"):
+                    raise ValueError("protected entity")
+        now = time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            erows = {
+                r["id"]: r["kind"]
+                for r in db.execute(
+                    "SELECT id,kind FROM entities WHERE id IN (SELECT value FROM json_each(?))",
+                    (dump(ids),),
+                )
+            }
+            missing = [x for x in ids if x not in erows]
+            for x in missing:
+                adapter, number, session = identity.split_adapter(x)
+                if not adapter or not number:
+                    raise ValueError("目标账号格式不正确")
+                if kind == "user" and session:
+                    raise ValueError("只能关联人物账号")
+                if kind == "session" and session != "gm":
+                    raise ValueError("只能关联群聊会话")
+                db.execute(
+                    "INSERT OR IGNORE INTO entities(id,kind,name,updated) VALUES (?,?,?,?)",
+                    (x, kind, "", now),
+                )
+            for x in ids:
+                if x in erows and erows[x] != kind:
+                    raise ValueError("entity kind mismatch")
+            # 校验现有组的类型兼容：不能把人物和群会话混在一个组
+            existing = []
+            for x in ids:
+                r = db.execute(
+                    "SELECT m.group_id, g.kind FROM identity_group_members m"
+                    " JOIN identity_groups g ON g.id=m.group_id WHERE m.entity_id=?",
+                    (x,),
+                ).fetchone()
+                if r:
+                    if r["kind"] != kind:
+                        raise ValueError("mixed group kinds")
+                    existing.append(r["group_id"])
+            existing = sorted(set(existing))
+            if existing:
+                gid = existing[0]
+                for other in existing[1:]:
+                    db.execute(
+                        "UPDATE identity_group_members SET group_id=? WHERE group_id=?",
+                        (gid, other),
+                    )
+                    db.execute("DELETE FROM identity_groups WHERE id=?", (other,))
+                for x in ids:
+                    db.execute(
+                        "INSERT OR IGNORE INTO identity_group_members(group_id,entity_id,created)"
+                        " VALUES (?,?,?)",
+                        (gid, x, now),
+                    )
+            else:
+                gid = "g:" + uid()
+                db.execute(
+                    "INSERT INTO identity_groups(id,kind,created) VALUES (?,?,?)",
+                    (gid, kind, now),
+                )
+                for x in ids:
+                    db.execute(
+                        "INSERT INTO identity_group_members(group_id,entity_id,created)"
+                        " VALUES (?,?,?)",
+                        (gid, x, now),
+                    )
+            self.bump(db)
+            return gid
+
+    def identity_group_remove(self, entity_id):
+        """解除关联：只删组成员关系，不动任何记忆数据。"""
+        entity_id = str(entity_id or "").strip()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT group_id FROM identity_group_members WHERE entity_id=?",
+                (entity_id,),
+            ).fetchone()
+            if not row:
+                return False
+            gid = row["group_id"]
+            db.execute(
+                "DELETE FROM identity_group_members WHERE entity_id=?", (entity_id,)
+            )
+            left = db.execute(
+                "SELECT count(*) FROM identity_group_members WHERE group_id=?", (gid,)
+            ).fetchone()[0]
+            if left <= 1:
+                # 剩一个人不再算组：清理组与最后一个成员关系
+                db.execute("DELETE FROM identity_group_members WHERE group_id=?", (gid,))
+                db.execute("DELETE FROM identity_groups WHERE id=?", (gid,))
+            self.bump(db)
+            return True
 
     def entities(self, query="", ids=None, limit=100, offset=0, summaries=0):
         clauses, args = [], []
@@ -1495,19 +1796,23 @@ class Store:
         with self.connect() as db:
             if scope == "global":
                 return [r[0] for r in db.execute("SELECT id FROM entities")]
+            sids = self.session_group_ids(sid) or [sid]
+            expanded_users = self.expand_users(users)
             rows = [
                 self.row(r)
                 for r in db.execute(
                     """SELECT sid,users FROM records WHERE deleted=0
-              AND (sid=? OR visibility='global' OR ((visibility='user' OR ?='linked') AND EXISTS
+              AND (sid IN (SELECT value FROM json_each(?)) OR visibility='global' OR ((visibility='user' OR ?='linked') AND EXISTS
                 (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?)))))""",
-                    (sid, scope, dump(list(users))),
+                    (dump(sids), scope, dump(expanded_users)),
                 )
             ]
-            ids = {sid, *users}
+            ids = {*sids, *expanded_users}
             for row in rows:
                 ids.update(row["users"])
                 ids.add(row["sid"])
+            for value in list(ids):
+                ids.update(self.identity_group_ids(value))
             return sorted(ids)
 
         # ★ 2026-10-12：本方法改了「注入可见」的内容 ⇒ 必须让进程内 memo 缓存失效 ✗
@@ -1544,8 +1849,8 @@ class Store:
         for row in rows:
             if visible is not None and row[0] not in visible:
                 continue
-            ids.append(row[0])
-        return ids[:20]
+            ids.extend(self.identity_group_ids(row[0]))
+        return list(dict.fromkeys(ids))[:20]
 
     # ── 身份绑定（2026-09-18 批次 3）────────────────────────────────
     def fact_health(self, threshold=15, now=None, limit=50, offset=0):
@@ -1633,6 +1938,17 @@ class Store:
             )
 
     def capture(self, sid, event_key, messages):
+        sid = self.resolve_alias(sid)
+        messages = [
+            {
+                **m,
+                "users": list(dict.fromkeys(
+                    self.resolve_alias(u) for u in (m.get("users") or [])
+                )),
+                "speaker_id": self.resolve_alias(m.get("speaker_id") or ""),
+            }
+            for m in messages
+        ]
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._ensure_entities(db, sid, {u for m in messages for u in m["users"]})
@@ -1762,15 +2078,17 @@ class Store:
         return list(rows)
 
     def context(self, sid, users=(), scope="session"):
+        sids = self.session_group_ids(sid) or [sid]
+        expanded_users = self.expand_users(users)
         with self.connect() as db:
             return [
                 self.row(r)
                 for r in db.execute(
                     """SELECT * FROM records WHERE active=1 AND deleted=0 AND
-                (sid=? OR visibility='global' OR (?='global' AND permanent=1) OR ((visibility='user' OR ?='linked') AND EXISTS
+                (sid IN (SELECT value FROM json_each(?)) OR visibility='global' OR (?='global' AND permanent=1) OR ((visibility='user' OR ?='linked') AND EXISTS
                   (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?)))))
                 ORDER BY permanent DESC,level DESC,position,id""",
-                    (sid, scope, scope, dump(list(users))),
+                    (dump(sids), scope, scope, dump(expanded_users)),
                 )
             ]
 
@@ -2141,24 +2459,25 @@ class Store:
                     break
         return result
 
-    @staticmethod
-    def _scope_clause(alias, scope, sid, users):
+    def _scope_clause(self, alias, scope, sid, users):
         """Visibility predicate shared by totals and top-user ranking."""
         if scope == "global":
             return "1=1", []
+        sids = dump(self.session_group_ids(sid) or [sid])
+        expanded = dump(self.expand_users(users))
         if scope == "linked":
             return (
-                f"({alias}.sid=? OR {alias}.visibility='global' OR EXISTS "
+                f"({alias}.sid IN (SELECT value FROM json_each(?)) OR {alias}.visibility='global' OR EXISTS "
                 f"(SELECT 1 FROM json_each({alias}.users) WHERE value IN "
                 "(SELECT value FROM json_each(?))))",
-                [sid, dump(list(users))],
+                [sids, expanded],
             )
         return (
-            f"({alias}.sid=? OR {alias}.visibility='global' OR "
+            f"({alias}.sid IN (SELECT value FROM json_each(?)) OR {alias}.visibility='global' OR "
             f"({alias}.visibility='user' AND EXISTS "
             f"(SELECT 1 FROM json_each({alias}.users) WHERE value IN "
             "(SELECT value FROM json_each(?)))))",
-            [sid, dump(list(users))],
+            [sids, expanded],
         )
 
     def totals(self, sid="", users=(), scope="session"):
@@ -2764,9 +3083,9 @@ class Store:
         target = normalize_text(content)
         with self.connect() as db:
             for row in db.execute(
-                "SELECT * FROM records WHERE sid=? AND permanent=1 AND deleted=0 "
-                "ORDER BY end DESC,id",
-                (sid,),
+                "SELECT * FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                " AND permanent=1 AND deleted=0 ORDER BY end DESC,id",
+                (dump(self.session_group_ids(sid) or [sid]),),
             ):
                 if normalize_text(row["content"]) == target:
                     return self.row(row)
@@ -2781,8 +3100,8 @@ class Store:
         clause = "permanent=1 AND deleted=0 AND active=1"
         args = ()
         if not all_sessions:
-            clause += " AND sid=?"
-            args = (sid,)
+            clause += " AND sid IN (SELECT value FROM json_each(?))"
+            args = (dump(self.session_group_ids(sid) or [sid]),)
         with self.connect() as db:
             return [
                 self.row(row)
@@ -3518,14 +3837,527 @@ class Store:
             }
             return report
 
+    # ── 关联/迁移预览与执行（v2.26.0）──────────────────────────
+    def _identity_counts(self, db, kind, ids):
+        if not ids:
+            return {}
+        blob = dump(ids)
+        if kind == "session":
+            records = db.execute(
+                "SELECT count(*) FROM records WHERE sid IN (SELECT value FROM json_each(?))",
+                (blob,),
+            ).fetchone()[0]
+            facts = db.execute(
+                "SELECT count(*) FROM facts WHERE sid IN (SELECT value FROM json_each(?))"
+                " OR subject IN (SELECT value FROM json_each(?))",
+                (blob, blob),
+            ).fetchone()[0]
+            names = db.execute(
+                "SELECT count(*) FROM entity_names WHERE entity_id IN (SELECT value FROM json_each(?))",
+                (blob,),
+            ).fetchone()[0]
+            jobs = db.execute(
+                "SELECT count(*) FROM jobs WHERE sid IN (SELECT value FROM json_each(?))",
+                (blob,),
+            ).fetchone()[0]
+        else:
+            records = db.execute(
+                "SELECT count(*) FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                " OR EXISTS (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?)))",
+                (blob, blob),
+            ).fetchone()[0]
+            facts = db.execute(
+                "SELECT count(*) FROM facts WHERE subject IN (SELECT value FROM json_each(?))"
+                " OR sid IN (SELECT value FROM json_each(?))"
+                " OR instr(relations, ?) > 0",
+                (blob, blob, str(ids[0])),
+            ).fetchone()[0]
+            names = db.execute(
+                "SELECT count(*) FROM entity_names WHERE entity_id IN (SELECT value FROM json_each(?))",
+                (blob,),
+            ).fetchone()[0]
+            jobs = db.execute(
+                "SELECT count(*) FROM jobs WHERE sid IN (SELECT value FROM json_each(?))",
+                (blob,),
+            ).fetchone()[0]
+        short = db.execute(
+            "SELECT count(*) FROM short_ids WHERE real IN (SELECT value FROM json_each(?))",
+            (blob,),
+        ).fetchone()[0]
+        return {
+            "records": int(records), "facts": int(facts), "names": int(names),
+            "jobs": int(jobs), "short_ids": int(short),
+        }
+
+    def identity_link_preview(self, kind, entity_ids):
+        kind = str(kind or "")
+        if kind not in ("user", "session"):
+            raise ValueError("invalid identity kind")
+        ids = [str(x).strip() for x in entity_ids if str(x or "").strip()]
+        ids = list(dict.fromkeys(ids))
+        if len(ids) < 2:
+            raise ValueError("need at least two accounts")
+        if kind == "user":
+            for x in ids:
+                if x in ("self", "global", "unscoped") or x.startswith("legacy:self"):
+                    raise ValueError("protected entity")
+        with self.connect() as db:
+            rows = {
+                r["id"]: dict(r)
+                for r in db.execute(
+                    "SELECT * FROM entities WHERE id IN (SELECT value FROM json_each(?))",
+                    (dump(ids),),
+                )
+            }
+            missing = [x for x in ids if x not in rows]
+            for x in missing:
+                adapter, number, session = identity.split_adapter(x)
+                if not adapter or not number:
+                    raise ValueError("目标账号格式不正确")
+                if kind == "user" and session:
+                    raise ValueError("只能关联人物账号")
+                if kind == "session" and session != "gm":
+                    raise ValueError("只能关联群聊会话")
+            for x in ids:
+                if x not in rows:
+                    continue
+                k = rows[x].get("kind")
+                if kind == "user" and k != "user":
+                    raise ValueError("只能关联人物账号")
+                if kind == "session" and k != "session":
+                    raise ValueError("只能关联群聊会话")
+            # 已有组必须同类型
+            for r in db.execute(
+                "SELECT m.entity_id, g.kind FROM identity_group_members m"
+                " JOIN identity_groups g ON g.id=m.group_id WHERE m.entity_id IN"
+                " (SELECT value FROM json_each(?))",
+                (dump(ids),),
+            ):
+                if r["kind"] != kind:
+                    raise ValueError("mixed group kinds")
+            counts = self._identity_counts(db, kind, ids)
+            rev = db.execute(
+                "SELECT value FROM meta WHERE key='revision'"
+            ).fetchone()[0]
+        raw = dump({"kind": kind, "ids": ids, "counts": counts, "revision": int(rev)})
+        plan_hash = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        return {
+            "ok": True, "kind": kind, "entity_ids": ids,
+            "members": [
+                {"id": x, "name": rows.get(x, {}).get("name", ""),
+                 "kind": rows.get(x, {}).get("kind", kind)}
+                for x in ids
+            ],
+            "counts": counts, "plan_hash": plan_hash,
+        }
+
+    def identity_migrate_preview(self, source_id, target_id, kind, mode):
+        source_id = str(source_id or "").strip()
+        target_id = str(target_id or "").strip()
+        mode = str(mode or "migrate")
+        if mode not in ("migrate", "rename"):
+            raise ValueError("invalid migration mode")
+        if not source_id or not target_id or source_id == target_id:
+            raise ValueError("invalid source or target")
+        if source_id in ("self", "global", "unscoped") or target_id in ("self", "global", "unscoped"):
+            raise ValueError("protected entity")
+        adapter, number, session = identity.split_adapter(target_id)
+        if not adapter or not number:
+            raise ValueError("target format invalid")
+        if (kind == "user" and session) or (kind == "session" and session != "gm"):
+            raise ValueError("target format invalid")
+        with self.connect() as db:
+            src = db.execute("SELECT * FROM entities WHERE id=?", (source_id,)).fetchone()
+            if not src:
+                raise ValueError("source not found")
+            if kind == "user" and src["kind"] != "user":
+                raise ValueError("source is not a user")
+            if kind == "session" and src["kind"] != "session":
+                raise ValueError("source is not a session")
+            target_exists = db.execute(
+                "SELECT 1 FROM entities WHERE id=?", (target_id,)
+            ).fetchone()
+            if mode == "rename" and target_exists:
+                raise ValueError("目标 ID 已存在，请使用迁移或关联账号")
+            if mode == "migrate" and target_exists:
+                tr = db.execute("SELECT * FROM entities WHERE id=?", (target_id,)).fetchone()
+                if kind == "user" and tr["kind"] != "user":
+                    raise ValueError("target kind mismatch")
+                if kind == "session" and tr["kind"] != "session":
+                    raise ValueError("target kind mismatch")
+            ids = [source_id]
+            if kind == "user":
+                sid = self._dm_sid_for_user(source_id)
+                if sid:
+                    ids.append(sid)
+            if kind == "user":
+                counts = self._identity_counts(db, "user", ids)
+            else:
+                counts = self._identity_counts(db, "session", ids)
+            counts["target_exists"] = bool(target_exists)
+            rev = db.execute("SELECT value FROM meta WHERE key='revision'").fetchone()[0]
+        raw = dump({"mode": mode, "kind": kind, "source": source_id,
+                    "target": target_id, "counts": counts, "revision": int(rev)})
+        return {
+            "ok": True, "mode": mode, "kind": kind, "source_id": source_id,
+            "target_id": target_id, "counts": counts,
+            "plan_hash": hashlib.sha256(raw.encode()).hexdigest()[:16],
+        }
+
+    @staticmethod
+    def _row_hash(row):
+        return hashlib.sha256(dump(dict(row)).encode()).hexdigest()
+
+    def _mig_add_before(self, db, mid, table, row):
+        if row is None:
+            return
+        pk = {
+            "records": "id", "facts": "id", "jobs": "id", "entities": "id",
+            "entity_names": "id", "short_ids": "short", "entity_aliases": "alias_id",
+        }[table]
+        rid = str(row[pk])
+        db.execute(
+            "INSERT OR IGNORE INTO identity_migration_rows"
+            "(migration_id,table_name,row_id,before_json,after_hash) VALUES (?,?,?,?,?)",
+            (mid, table, rid, dump(dict(row)), ""),
+        )
+
+    def _mig_finalize(self, db, mid):
+        pk = {
+            "records": "id", "facts": "id", "jobs": "id", "entities": "id",
+            "entity_names": "id", "short_ids": "short", "entity_aliases": "alias_id",
+        }
+        for r in db.execute(
+            "SELECT table_name,row_id FROM identity_migration_rows WHERE migration_id=?",
+            (mid,),
+        ).fetchall():
+            table = r["table_name"]
+            col = pk.get(table)
+            if not col:
+                continue
+            row = db.execute(
+                f"SELECT * FROM {table} WHERE {col}=?", (r["row_id"],)
+            ).fetchone()
+            h = self._row_hash(row) if row is not None else "null"
+            db.execute(
+                "UPDATE identity_migration_rows SET after_hash=?"
+                " WHERE migration_id=? AND table_name=? AND row_id=?",
+                (h, mid, table, r["row_id"]),
+            )
+
+    def _mig_replace_json_ids(self, value, mapping):
+        if not mapping:
+            return value
+        if isinstance(value, str):
+            return mapping.get(value, value)
+        return value
+
+    def identity_migrate_apply(self, source_id, target_id, kind, mode, plan_hash=""):
+        source_id = str(source_id or "").strip()
+        target_id = str(target_id or "").strip()
+        kind = str(kind or "user")
+        mode = str(mode or "migrate")
+        plan = self.identity_migrate_preview(source_id, target_id, kind, mode)
+        if plan_hash and plan["plan_hash"] != plan_hash:
+            raise ValueError("plan changed; preview again")
+        now = time.time()
+        mid = "m:" + uid()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # 目标实体（不存在则创建）
+            src_row = db.execute("SELECT * FROM entities WHERE id=?", (source_id,)).fetchone()
+            if not src_row:
+                raise ValueError("source not found")
+            dst_row = db.execute("SELECT * FROM entities WHERE id=?", (target_id,)).fetchone()
+            if mode == "rename" and dst_row:
+                raise ValueError("目标 ID 已存在，请使用迁移或关联账号")
+            if mode == "migrate" and dst_row:
+                if kind == "user" and dst_row["kind"] != "user":
+                    raise ValueError("target kind mismatch")
+                if kind == "session" and dst_row["kind"] != "session":
+                    raise ValueError("target kind mismatch")
+            # 记录源私聊会话（用户迁移）
+            source_sid = self._dm_sid_for_user(source_id) if kind == "user" else source_id
+            target_sid = self._dm_sid_for_user(target_id) if kind == "user" else target_id
+            # 先把所有会改动的行快照下来
+            def snap(table, sql, args):
+                for row in db.execute(sql, args).fetchall():
+                    self._mig_add_before(db, mid, table, row)
+            snap("entities", "SELECT * FROM entities WHERE id IN (SELECT value FROM json_each(?))",
+                 (dump([x for x in (source_id, source_sid, target_id, target_sid) if x]),))
+            snap("entity_names", "SELECT * FROM entity_names WHERE entity_id IN (SELECT value FROM json_each(?))",
+                 (dump([source_id, source_sid] if source_sid else [source_id]),))
+            if kind == "user":
+                rec_where = (
+                    "sid IN (SELECT value FROM json_each(?)) OR speaker_id=? OR "
+                    "EXISTS (SELECT 1 FROM json_each(records.users) WHERE value=?)"
+                )
+                rec_args = (dump([source_sid] if source_sid else [source_id]), source_id, source_id)
+                fact_where = (
+                    "subject=? OR sid=? OR instr(relations, ?) > 0"
+                )
+                fact_args = (source_id, source_sid or source_id, source_id)
+                job_sids = [source_sid] if source_sid else []
+            else:
+                rec_where = "sid=?"
+                rec_args = (source_id,)
+                fact_where = "sid=? OR subject=? OR instr(relations, ?) > 0"
+                fact_args = (source_id, source_id, source_id)
+                job_sids = [source_id]
+            snap("records", "SELECT * FROM records WHERE " + rec_where, rec_args)
+            snap("facts", "SELECT * FROM facts WHERE " + fact_where, fact_args)
+            if job_sids:
+                snap("jobs", "SELECT * FROM jobs WHERE sid IN (SELECT value FROM json_each(?))",
+                     (dump(job_sids),))
+            short_ids = [source_id] + ([source_sid] if source_sid else [])
+            snap("short_ids", "SELECT * FROM short_ids WHERE real IN (SELECT value FROM json_each(?))",
+                 (dump([x for x in short_ids if x]),))
+            # 记录会被新建的目标实体（撤销时删除）
+            if dst_row is None:
+                db.execute(
+                    "INSERT INTO identity_migration_rows"
+                    "(migration_id,table_name,row_id,before_json,after_hash) VALUES (?,?,?,?,?)",
+                    (mid, "entities", target_id, "null", ""),
+                )
+            if kind == "user" and target_sid:
+                t_session = db.execute(
+                    "SELECT 1 FROM entities WHERE id=?", (target_sid,)
+                ).fetchone()
+                if t_session is None:
+                    db.execute(
+                        "INSERT INTO identity_migration_rows"
+                        "(migration_id,table_name,row_id,before_json,after_hash) VALUES (?,?,?,?,?)",
+                        (mid, "entities", target_sid, "null", ""),
+                    )
+            # 1) 目标实体
+            if dst_row is None:
+                db.execute(
+                    "INSERT INTO entities(id,kind,name,revision,updated) VALUES (?,?,?,?,?)",
+                    (target_id, kind, src_row["name"], 1, now),
+                )
+            else:
+                db.execute(
+                    "UPDATE entities SET updated=MAX(updated,?),revision=revision+1 WHERE id=?",
+                    (now, target_id),
+                )
+            if kind == "user" and target_sid and t_session is None:
+                db.execute(
+                    "INSERT OR IGNORE INTO entities(id,kind,name,updated) VALUES (?,'session','',?)",
+                    (target_sid, now),
+                )
+            # 2) records
+            for row in db.execute("SELECT * FROM records WHERE " + rec_where, rec_args).fetchall():
+                u = json.loads(row["users"] or "[]")
+                u = [target_id if x == source_id else x for x in u]
+                u = list(dict.fromkeys(u))
+                new_sid = target_sid if (kind == "user" and row["sid"] == source_sid) else (
+                    target_id if kind == "session" else row["sid"]
+                )
+                sp = target_id if row["speaker_id"] == source_id else row["speaker_id"]
+                db.execute(
+                    "UPDATE records SET sid=?,users=?,speaker_id=?,revision=revision+1 WHERE id=?",
+                    (new_sid, dump(u), sp, row["id"]),
+                )
+            # 3) facts
+            for row in db.execute("SELECT * FROM facts WHERE " + fact_where, fact_args).fetchall():
+                sub = target_id if row["subject"] == source_id else row["subject"]
+                rels = []
+                for rel in json.loads(row["relations"] or "[]"):
+                    rel = dict(rel)
+                    if rel.get("subject") == source_id:
+                        rel["subject"] = target_id
+                    if rel.get("object") == source_id:
+                        rel["object"] = target_id
+                    rels.append(rel)
+                new_sid = target_sid if (kind == "user" and row["sid"] == source_sid) else (
+                    target_id if kind == "session" else row["sid"]
+                )
+                fp = fact_fingerprint({
+                    "category": row["category"], "subject": sub,
+                    "content": row["content"], "reason": row["reason"],
+                    "scenario": row["scenario"], "relations": rels,
+                })
+                db.execute(
+                    "UPDATE facts SET sid=?,subject=?,relations=?,fingerprint=?,revision=revision+1 WHERE id=?",
+                    (new_sid, sub, dump(rels), fp, row["id"]),
+                )
+            # 4) jobs
+            for row in db.execute(
+                "SELECT * FROM jobs WHERE sid IN (SELECT value FROM json_each(?))",
+                (dump([x for x in job_sids if x]),),
+            ).fetchall():
+                new_sid = target_sid if kind == "user" else target_id
+                try:
+                    db.execute("UPDATE jobs SET sid=? WHERE id=?", (new_sid, row["id"]))
+                except sqlite3.IntegrityError:
+                    pass
+            # 5) short ids
+            for old in short_ids:
+                if not old:
+                    continue
+                new = target_sid if (kind == "user" and old == source_sid) else target_id
+                r = db.execute("SELECT short FROM short_ids WHERE real=?", (old,)).fetchone()
+                if r:
+                    exists = db.execute("SELECT 1 FROM short_ids WHERE real=?", (new,)).fetchone()
+                    if exists and new != old:
+                        db.execute("DELETE FROM short_ids WHERE short=?", (r["short"],))
+                    else:
+                        db.execute("UPDATE short_ids SET real=? WHERE short=?", (new, r["short"]))
+            # 6) entity_names
+            for row in db.execute(
+                "SELECT * FROM entity_names WHERE entity_id IN (SELECT value FROM json_each(?))",
+                (dump([source_id, source_sid] if source_sid else [source_id]),),
+            ).fetchall():
+                new = target_sid if (kind == "user" and row["entity_id"] == source_sid) else target_id
+                db.execute(
+                    "UPDATE entity_names SET entity_id=? WHERE id=?", (new, row["id"])
+                )
+            # 7) 删除源实体/源会话实体，写别名
+            for old in list(dict.fromkeys(x for x in (source_id, source_sid) if x)):
+                if old == target_id or old == target_sid:
+                    continue
+                db.execute("DELETE FROM entities WHERE id=?", (old,))
+                db.execute(
+                    "INSERT OR REPLACE INTO entity_aliases(alias_id,canonical_id,kind,reason,created)"
+                    " VALUES (?,?,?,?,?)",
+                    (old, target_sid if (kind == "user" and old == source_sid) else target_id,
+                     kind, mode, now),
+                )
+                db.execute(
+                    "INSERT INTO identity_migration_rows"
+                    "(migration_id,table_name,row_id,before_json,after_hash) VALUES (?,?,?,?,?)",
+                    (mid, "entity_aliases", old, "null", ""),
+                )
+            db.execute(
+                "INSERT INTO identity_migrations(id,mode,kind,source_id,target_id,counts,created)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (mid, mode, kind, source_id, target_id, dump(plan["counts"]), now),
+            )
+            self._mig_finalize(db, mid)
+            self.bump(db)
+            return {"ok": True, "migration_id": mid, "kind": kind, "mode": mode,
+                    "source_id": source_id, "target_id": target_id, "counts": plan["counts"]}
+
+    def identity_migrations_list(self, limit=20):
+        with self.connect() as db:
+            return [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM identity_migrations ORDER BY created DESC LIMIT ?",
+                    (max(1, min(100, int(limit or 20))),),
+                )
+            ]
+
+    def identity_migration_undo(self, migration_id):
+        migration_id = str(migration_id or "").strip()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            mig = db.execute(
+                "SELECT * FROM identity_migrations WHERE id=?", (migration_id,)
+            ).fetchone()
+            if not mig:
+                raise ValueError("migration not found")
+            if mig["undone_at"]:
+                raise ValueError("already undone")
+            rows = db.execute(
+                "SELECT * FROM identity_migration_rows WHERE migration_id=?",
+                (migration_id,),
+            ).fetchall()
+            pk = {
+                "records": "id", "facts": "id", "jobs": "id", "entities": "id",
+                "entity_names": "id", "short_ids": "short", "entity_aliases": "alias_id",
+            }
+            # 冲突检查：当前行必须仍是迁移后的状态
+            for r in rows:
+                table = r["table_name"]
+                col = pk.get(table)
+                if not col:
+                    continue
+                cur = db.execute(
+                    f"SELECT * FROM {table} WHERE {col}=?", (r["row_id"],)
+                ).fetchone()
+                h = self._row_hash(cur) if cur is not None else "null"
+                if r["after_hash"] and h != r["after_hash"]:
+                    raise ValueError("迁移涉及的部分数据已被修改，无法撤销")
+            # 目标实体是本次新建时：迁移后若又产生了引用它的新数据，
+            # 撤销会删除目标并留下孤儿记录/事实 → 整次拒绝。
+            created_entities = {
+                r["row_id"] for r in rows
+                if r["table_name"] == "entities" and r["before_json"] == "null"
+            }
+            if created_entities:
+                target = str(mig["target_id"] or "")
+                target_sid = (
+                    self._dm_sid_for_user(target)
+                    if mig["kind"] == "user" else target
+                )
+                known_records = {
+                    r["row_id"] for r in rows if r["table_name"] == "records"
+                }
+                known_facts = {
+                    r["row_id"] for r in rows if r["table_name"] == "facts"
+                }
+                if target in created_entities or target_sid in created_entities:
+                    extra_records = [
+                        row[0] for row in db.execute(
+                            "SELECT id FROM records WHERE "
+                            "(sid=? OR sid=? OR speaker_id=? OR EXISTS "
+                            "(SELECT 1 FROM json_each(records.users) WHERE value=?))"
+                            " AND id NOT IN (SELECT value FROM json_each(?))",
+                            (target, target_sid, target, target,
+                             dump(sorted(known_records))),
+                        ).fetchall()
+                    ]
+                    extra_facts = [
+                        row[0] for row in db.execute(
+                            "SELECT id FROM facts WHERE (subject=? OR sid=? OR sid=?)"
+                            " AND id NOT IN (SELECT value FROM json_each(?))",
+                            (target, target, target_sid,
+                             dump(sorted(known_facts))),
+                        ).fetchall()
+                    ]
+                    if extra_records or extra_facts:
+                        raise ValueError("迁移后产生了新数据，无法撤销")
+            # 恢复
+            for r in rows:
+                table = r["table_name"]
+                col = pk.get(table)
+                if not col:
+                    continue
+                before = r["before_json"]
+                if before == "null":
+                    db.execute(f"DELETE FROM {table} WHERE {col}=?", (r["row_id"],))
+                    continue
+                data = json.loads(before)
+                cols = [k for k in data.keys() if k != col]
+                sets = ",".join(f"{k}=?" for k in cols)
+                vals = [data[k] for k in cols]
+                if sets:
+                    db.execute(
+                        f"UPDATE {table} SET {sets} WHERE {col}=?",
+                        [*vals, r["row_id"]],
+                    )
+                else:
+                    db.execute(
+                        f"UPDATE {table} SET {col}={col} WHERE {col}=?", (r["row_id"],)
+                    )
+            db.execute(
+                "UPDATE identity_migrations SET undone_at=? WHERE id=?",
+                (time.time(), migration_id),
+            )
+            self.bump(db)
+            return {"ok": True, "migration_id": migration_id}
+
+
     def permanent_stats(self, sid):
         """Active vs archived permanent memories, for diagnostics."""
         with self.connect() as db:
             row = db.execute(
                 "SELECT sum(CASE WHEN active=1 AND cold=0 THEN 1 ELSE 0 END) AS live, "
                 "sum(CASE WHEN active=0 OR cold=1 THEN 1 ELSE 0 END) AS archived "
-                "FROM records WHERE sid=? AND permanent=1 AND deleted=0",
-                (sid,),
+                "FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                " AND permanent=1 AND deleted=0",
+                (dump(self.session_group_ids(sid) or [sid]),),
             ).fetchone()
         return {"live": row["live"] or 0, "archived": row["archived"] or 0}
 
@@ -3843,12 +4675,13 @@ class Store:
         if not rows:
             return None
         entity = rows[0]
-        where, args = ["deleted=0", "subject=?"], [entity_id]
+        group_ids = self.identity_group_ids(entity_id)
+        where, args = ["deleted=0", "subject IN (SELECT value FROM json_each(?))"], [dump(group_ids)]
         if hide_pending:
             where.append("merge_pending=0")
         if not global_scope and sid:
-            where.append("sid=?")
-            args.append(sid)
+            where.append("sid IN (SELECT value FROM json_each(?))")
+            args.append(dump(self.session_group_ids(sid) or [sid]))
         with self.connect() as db:
             facts = [
                 self.row(r)
@@ -3859,9 +4692,10 @@ class Store:
                 )
             ]
             relations = []
+            group_set = set(group_ids)
             for fact in facts:
                 for rel in fact["relations"]:
-                    if rel.get("subject") == entity_id or rel.get("object") == entity_id:
+                    if rel.get("subject") in group_set or rel.get("object") in group_set:
                         relations.append({**rel, "fact_id": fact["id"]})
             sessions = {
                 r[0]
@@ -3872,8 +4706,10 @@ class Store:
                 )
             }
             last_active = db.execute(
-                "SELECT max(start) FROM records WHERE deleted=0 AND users LIKE ?",
-                ("%" + entity_id + "%",),
+                "SELECT max(start) FROM records WHERE deleted=0 AND EXISTS "
+                "(SELECT 1 FROM json_each(records.users) WHERE value IN "
+                "(SELECT value FROM json_each(?)))",
+                (dump(group_ids),),
             ).fetchone()[0]
         groups = {}
         for fact in facts:
@@ -3898,6 +4734,10 @@ class Store:
                     )
                 )[:10],
                 "history": entity["history"][:20],
+                "linked_accounts": [x for x in group_ids if x != entity_id]
+                if entity.get("kind") == "user" else [],
+                "linked_sessions": [x for x in group_ids if x != entity_id]
+                if entity.get("kind") == "session" else [],
             },
             "summary": summary,
             "categories": groups,
@@ -4063,6 +4903,16 @@ class Store:
         skip_media=True,
     ):
         clauses, args = ["deleted=0"], []
+        sid_group = self.session_group_ids(sid) if sid else []
+        users_expanded = self.expand_users(users)
+        exclude_sids = (
+            self.session_group_ids(exclude_sid) if exclude_sid else []
+        )
+        subject_group = self.identity_group_ids(subject) if subject else []
+        prefer_sid_group = (
+            self.session_group_ids(prefer_sid) if prefer_sid else []
+        )
+        prefer_users_expanded = self.expand_users(prefer_users)
         if skip_media:
             # v2.18.9：只有表情/图片的消息默认不进召回 ✗（纯占上下文 ✓）
             # 数据仍在库里 ✓ 关掉开关即可召回 ✓
@@ -4078,23 +4928,23 @@ class Store:
         if exclude_ids:
             clauses.append("id NOT IN (SELECT value FROM json_each(?))")
             args.append(dump(list(exclude_ids)))
-        if exclude_sid:
-            clauses.append("sid<>?")
-            args.append(exclude_sid)
+        if exclude_sids:
+            clauses.append("sid NOT IN (SELECT value FROM json_each(?))")
+            args.append(dump(exclude_sids))
         if strict_session and sid:
             # Admin browsing: show exactly this session, not the global recall view.
             clauses.append("sid=?")
             args.append(sid)
         elif scope == "session":
             clauses.append(
-                "(sid=? OR visibility='global' OR (visibility='user' AND EXISTS (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?)))) )"
+                "(sid IN (SELECT value FROM json_each(?)) OR visibility='global' OR (visibility='user' AND EXISTS (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?)))) )"
             )
-            args.extend([sid, dump(list(users))])
+            args.extend([dump(sid_group or [sid]), dump(users_expanded)])
         elif scope == "linked":
             clauses.append(
-                "(sid=? OR visibility='global' OR EXISTS (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?))))"
+                "(sid IN (SELECT value FROM json_each(?)) OR visibility='global' OR EXISTS (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?))))"
             )
-            args.extend([sid, dump(list(users))])
+            args.extend([dump(sid_group or [sid]), dump(users_expanded)])
         if keyword:
             # 两侧都做空白归一：库里存着「翅 膀」时，用「翅膀」也要搜得到（反之亦然）
             clauses.append("""(instr(lower(squeeze(summary)),lower(squeeze(?)))>0 OR EXISTS
@@ -4115,18 +4965,21 @@ class Store:
             clauses.append("active=1")
         if subject:
             clauses.append(
-                "EXISTS (SELECT 1 FROM json_each(records.users) WHERE value=?)"
+                "EXISTS (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?)))"
             )
-            args.append(subject)
+            args.append(dump(subject_group or [subject]))
         tier_sql, tier_args = "", []
         if prefer_sid or prefer_users:
             # Session affinity only reorders; the recall scope stays untouched.
             tier_sql = (
-                "CASE WHEN sid=? THEN 0 WHEN EXISTS(SELECT 1 FROM json_each(records.users) "
+                "CASE WHEN sid IN (SELECT value FROM json_each(?)) THEN 0 WHEN EXISTS(SELECT 1 FROM json_each(records.users) "
                 "WHERE value IN (SELECT value FROM json_each(?))) THEN 1 "
                 "WHEN visibility='global' THEN 2 ELSE 3 END, "
             )
-            tier_args = [prefer_sid, dump(list(prefer_users))]
+            tier_args = [
+                dump(prefer_sid_group or [prefer_sid]),
+                dump(prefer_users_expanded or list(prefer_users)),
+            ]
         with self.connect() as db:
             # ★ 2026-09-20 观测：记录本轮**走哪条取数分支**（纯日志 ✓ 不影响逻辑）
             logger.debug("[recall] 分支=%s lexical=%r vector=%s fts_state=%s",
@@ -4361,6 +5214,16 @@ class Store:
         min_score=0,
     ):
         where, args = ["deleted=0"], []
+        sid_group = self.session_group_ids(sid) if sid else []
+        users_expanded = self.expand_users(users)
+        subject_group = self.identity_group_ids(subject) if subject else []
+        prefer_sid_group = (
+            self.session_group_ids(prefer_sid) if prefer_sid else []
+        )
+        prefer_users_expanded = self.expand_users(prefer_users)
+        prefer_subject_group = []
+        for value in prefer_subjects or ():
+            prefer_subject_group.extend(self.identity_group_ids(value))
         if hide_pending:
             where.append("merge_pending=0")
         if exclude_ids:
@@ -4370,17 +5233,19 @@ class Store:
             if include_shared:
                 # Facts explicitly parked in the global bucket (cross-session
                 # merges) are shared knowledge, so they are visible everywhere.
-                where.append("""(sid=? OR sid='global' OR EXISTS (SELECT 1 FROM records,json_each(facts.sources) AS src WHERE records.id=src.value
+                where.append("""(sid IN (SELECT value FROM json_each(?)) OR sid='global' OR EXISTS (SELECT 1 FROM records,json_each(facts.sources) AS src WHERE records.id=src.value
                   AND records.deleted=0 AND (records.visibility='global' OR (records.visibility='user' AND EXISTS
                   (SELECT 1 FROM json_each(records.users) WHERE value IN (SELECT value FROM json_each(?)))))))""")
-                args.extend([sid, dump(list(users))])
+                args.extend([dump(sid_group or [sid]), dump(users_expanded)])
             else:
-                where.append("sid=?")
-                args.append(sid)
-        for key, value in [("subject", subject), ("category", category)]:
-            if value:
-                where.append(key + "=?")
-                args.append(value)
+                where.append("sid IN (SELECT value FROM json_each(?))")
+                args.append(dump(sid_group or [sid]))
+        if subject:
+            where.append("subject IN (SELECT value FROM json_each(?))")
+            args.append(dump(subject_group or [subject]))
+        if category:
+            where.append("category=?")
+            args.append(category)
         tier_parts, tier_args = [], []
         if prefer_sid or prefer_users:
             if prefer_users_first and prefer_users:
@@ -4388,22 +5253,30 @@ class Store:
                 # 排在本会话的高重要度路人前面。
                 tier_parts.append(
                     "CASE WHEN subject IN (SELECT value FROM json_each(?)) THEN 0 "
-                    "WHEN sid=? THEN 1 ELSE 2 END"
+                    "WHEN sid IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END"
                 )
-                tier_args += [dump(list(prefer_users)), prefer_sid]
+                tier_args += [
+                    dump(prefer_users_expanded or list(prefer_users)),
+                    dump(prefer_sid_group or [prefer_sid]),
+                ]
             else:
                 # Same session first, then facts about the current participants.
                 tier_parts.append(
-                    "CASE WHEN sid=? THEN 0 WHEN subject IN "
+                    "CASE WHEN sid IN (SELECT value FROM json_each(?)) THEN 0 WHEN subject IN "
                     "(SELECT value FROM json_each(?)) THEN 1 ELSE 2 END"
                 )
-                tier_args += [prefer_sid, dump(list(prefer_users))]
+                tier_args += [
+                    dump(prefer_sid_group or [prefer_sid]),
+                    dump(prefer_users_expanded or list(prefer_users)),
+                ]
         if prefer_subjects:
             # Then facts about entities named in the current message.
             tier_parts.append(
                 "CASE WHEN subject IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END"
             )
-            tier_args.append(dump(list(prefer_subjects)))
+            tier_args.append(
+                dump(list(dict.fromkeys(prefer_subject_group or list(prefer_subjects))))
+            )
         tier_sql = (", ".join(tier_parts) + ", ") if tier_parts else ""
         with self.connect() as db:
             if lexical:
@@ -4444,11 +5317,14 @@ class Store:
         但事实本身仍按 subject 归组，不会被合并。
         """
         entity_id = str(entity_id or "").strip()
+        group_ids = set(self.identity_group_ids(entity_id)) if entity_id else set()
         token_set = {
             str(value).strip()
             for value in (tokens or ())
             if str(value or "").strip()
         }
+        for value in group_ids:
+            token_set.add(value)
         if not entity_id or not token_set:
             return []
         where = [
@@ -4469,19 +5345,24 @@ class Store:
             # 来源记录对当前用户可见的共享事实。否则 session/linked 的
             # 「相关人物」会绕过访问范围，把别的会话内容带进来。
             where.append(
-                "(f.sid=? OR f.sid='global' OR EXISTS ("
+                "(f.sid IN (SELECT value FROM json_each(?)) OR f.sid='global' OR EXISTS ("
                 "SELECT 1 FROM records, json_each(f.sources) AS src "
                 "WHERE records.id=src.value AND records.deleted=0 "
                 "AND (records.visibility='global' OR (records.visibility='user' "
                 "AND EXISTS (SELECT 1 FROM json_each(records.users) "
                 "WHERE value IN (SELECT value FROM json_each(?)))))))"
             )
-            args.extend([str(sid or ""), dump(list(users or ()))])
+            args.extend([
+                dump(self.session_group_ids(sid) or [str(sid or "")]),
+                dump(self.expand_users(users or ())),
+            ])
         if exclude_subjects:
+            excluded = []
+            for value in exclude_subjects:
+                if value:
+                    excluded.extend(self.identity_group_ids(str(value)))
             where.append("f.subject NOT IN (SELECT value FROM json_each(?))")
-            args.append(dump(list(dict.fromkeys(
-                str(value) for value in exclude_subjects if value
-            ))))
+            args.append(dump(list(dict.fromkeys(excluded))))
         # 先用 instr 做廉价预筛（JSON 里确实可能出现这个 id/名字），
         # 再用 Python 精确比对 subject/object；instr 对脏 JSON 也不会抛错。
         matches = []
@@ -4513,7 +5394,7 @@ class Store:
                     other = subject
                 else:
                     continue
-                if not other or other == entity_id:
+                if not other or other in group_ids:
                     continue
                 if relation_issue({
                     "subject": subject,
@@ -4530,8 +5411,8 @@ class Store:
 
     def audit_candidates(self, sid, limit=20, recheck_seconds=0):
         """Facts eligible for audit: never audited, or stale beyond the cooldown."""
-        where = ["deleted=0", "merge_pending=0", "sid=?"]
-        args = [sid]
+        where = ["deleted=0", "merge_pending=0", "sid IN (SELECT value FROM json_each(?))"]
+        args = [dump(self.session_group_ids(sid) or [sid])]
         if recheck_seconds > 0:
             where.append("(audited=0 OR audited < ?)")
             args.append(time.time() - recheck_seconds)
@@ -4619,9 +5500,9 @@ class Store:
                 {"id": r["id"], "content": r["content"]}
                 for r in db.execute(
                     "SELECT id, content FROM facts WHERE deleted=0 AND merge_pending=0"
-                    " AND (sid=? OR sid='global')"
+                    " AND (sid IN (SELECT value FROM json_each(?)) OR sid='global')"
                     " ORDER BY importance DESC, created DESC, id LIMIT ?",
-                    (sid, want + 1),
+                    (dump(self.session_group_ids(sid) or [sid]), want + 1),
                 )
             ]
         truncated = len(rows) > want
@@ -4677,9 +5558,10 @@ class Store:
                 rows = [
                     self.row(r)
                     for r in db.execute(
-                        "SELECT * FROM records WHERE sid=? AND permanent=1 AND deleted=0"
-                        " AND active=1 AND cold=0" + locked_clause,
-                        (sid,),
+                        "SELECT * FROM records WHERE sid IN (SELECT value FROM json_each(?))"
+                        " AND permanent=1 AND deleted=0 AND active=1 AND cold=0"
+                        + locked_clause,
+                        (dump(self.session_group_ids(sid) or [sid]),),
                     )
                 ]
         if ids:
@@ -4792,8 +5674,9 @@ class Store:
         """
         from .retrieval import similarity
 
-        where = ["f.deleted=0", "f.merge_pending=0", "f.subject=?"]
-        args = [subject]
+        subject_group = self.identity_group_ids(subject) or [subject]
+        where = ["f.deleted=0", "f.merge_pending=0", "f.subject IN (SELECT value FROM json_each(?))"]
+        args = [dump(subject_group)]
         if cross_category_threshold is None:
             where.append("f.category=?")
             args.append(category)
@@ -4802,8 +5685,8 @@ class Store:
             # 事件/约定/资源不跨会话合并。
             where.append("f.category IN ('profile','preference','relationship')")
         if not cross_session:
-            where.append("f.sid=?")
-            args.append(sid)
+            where.append("f.sid IN (SELECT value FROM json_each(?))")
+            args.append(dump(self.session_group_ids(sid) or [sid]))
         if exclude_ids:
             where.append("f.id NOT IN (SELECT value FROM json_each(?))")
             args.append(dump(list(exclude_ids)))
@@ -4836,8 +5719,8 @@ class Store:
         if pending_only:
             where.append("f.merge_pending=1")
         if sid:
-            where.append("f.sid=?")
-            args.append(sid)
+            where.append("f.sid IN (SELECT value FROM json_each(?))")
+            args.append(dump(self.session_group_ids(sid) or [sid]))
         if ids:
             where.append("f.id IN (SELECT value FROM json_each(?))")
             args.append(dump(list(ids)))
@@ -5068,8 +5951,8 @@ class Store:
         """
         where, args = ["f.deleted=0", "f.created>=?"], [since]
         if sid:
-            where.append("f.sid=?")
-            args.append(sid)
+            where.append("f.sid IN (SELECT value FROM json_each(?))")
+            args.append(dump(self.session_group_ids(sid) or [sid]))
         with self.connect() as db:
             return [
                 self.row(r)
@@ -5395,9 +6278,16 @@ class Store:
                     raise Conflict("merge source changed")
                 rows[fact_id] = row
             target = rows[target_id]
+            def _group_key(entity_id):
+                hit = db.execute(
+                    "SELECT group_id FROM identity_group_members WHERE entity_id=?",
+                    (entity_id,),
+                ).fetchone()
+                return hit[0] if hit else entity_id
+            target_group_key = _group_key(target["subject"])
             if any(
-                (rows[k]["subject"], rows[k]["category"])
-                != (target["subject"], target["category"])
+                rows[k]["category"] != target["category"]
+                or _group_key(rows[k]["subject"]) != target_group_key
                 for k in group
             ):
                 raise ValueError("cross-scope merge is forbidden")
