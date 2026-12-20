@@ -1936,6 +1936,8 @@ button.primary:hover::after {
 .ooc-tab { padding: 5px 10px; border-radius: 999px; font-size: 11.5px; background: var(--panel); color: var(--muted); }
 .ooc-tab.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .ooc-tabs-row .ooc-tip { margin-left: auto; color: var(--muted); font-size: 11.5px; }
+.ooc-tabs-row .ooc-rescan { padding: 5px 10px; font-size: 11.5px; }
+.ooc-tabs-row .ooc-rescan.on { background: var(--soft); border-color: var(--accent); color: var(--accent); }
 .ooc-selectbar { display: none; align-items: center; gap: 8px; padding: 8px 22px; background: var(--soft); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 12px; flex-wrap: wrap; }
 .ooc-selectbar.show { display: flex; }
 .ooc-selectbar .ooc-count { color: var(--accent); font-weight: 600; }

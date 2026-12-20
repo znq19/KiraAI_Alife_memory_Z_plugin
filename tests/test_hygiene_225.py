@@ -665,6 +665,57 @@ class TestLLMDisplayLabels(Base):
         assert subjects["一号小明"] == "qq:1"
         assert subjects["二号小明"] == "qq:2"
 
+class TestOocSkipPersistence(Base):
+    def test_skip_hides_from_scan_until_revision_changes(self):
+        recs = self.add_records(["assistant"])
+        fact = self.add_fact(
+            subject="self", content="我拒绝写某类内容", source_ids=[recs[0]]
+        )
+        report = self.store.ooc_cleanup(apply=False, detail=True)
+        assert any(x["id"] == fact for x in report["items"])
+        item = next(x for x in report["items"] if x["id"] == fact)
+        self.store.ooc_skip_set("fact", fact, item["revision"], "keep")
+        hidden = self.store.ooc_cleanup(apply=False, detail=True)
+        assert all(x["id"] != fact for x in hidden["items"])
+        assert hidden["skipped"] >= 1
+        # old bulk cleanup must not delete a row the user kept
+        cleaned = self.store.ooc_cleanup(apply=True)
+        assert cleaned["removed"]["facts"] == 0
+        with self.store.connect() as db:
+            assert db.execute(
+                "SELECT deleted FROM facts WHERE id=?", (fact,)
+            ).fetchone()["deleted"] == 0
+        shown = self.store.ooc_cleanup(apply=False, detail=True, include_skipped=True)
+        assert any(x["id"] == fact for x in shown["items"])
+        # content/revision change -> comes back in default scan
+        self.store.edit(
+            "fact", fact, None,
+            {"content": "我拒绝写另一类内容"},
+            "test change",
+        )
+        again = self.store.ooc_cleanup(apply=False, detail=True)
+        assert any(x["id"] == fact for x in again["items"])
+
+    def test_skip_archive_and_reject_stale_revision(self):
+        self.store.capture(self.sid, "a1", [
+            {"role": "user", "content": "聊了猫", "time": 1.0, "users": ["qq:u"]},
+            {"role": "assistant", "content": "好", "time": 2.0, "users": ["qq:u"], "speaker_id": "bot"},
+        ])
+        rows = [r for r in self.store.active(self.sid) if r["level"] == 0]
+        l1 = self.store.compress(
+            self.sid, rows, 1,
+            {"summary": "聊了猫。助手表示做不了。", "facts": []},
+        )
+        report = self.store.ooc_cleanup(apply=False, detail=True)
+        item = next(x for x in report["items"] if x["id"] == l1)
+        self.store.ooc_skip_set("archive", l1, item["revision"], "skip")
+        assert all(x["id"] != l1 for x in self.store.ooc_cleanup(False, detail=True)["items"])
+        try:
+            self.store.ooc_skip_set("archive", l1, item["revision"] + 1, "skip")
+            assert False, "stale revision must be rejected"
+        except ValueError:
+            pass
+
 class TestOocScanDetails(Base):
     def test_detail_scan_items_include_evidence_and_why(self):
         recs = self.add_records(["assistant", "user"])

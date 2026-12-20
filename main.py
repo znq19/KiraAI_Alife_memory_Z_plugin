@@ -74,6 +74,7 @@ from .contracts import (
     SelfAccountEdit,
     OocCleanup,
     OocReview,
+    OocSkip,
     ArchiveCleanup,
     TrashPurge,
     TrashRestore,
@@ -7355,15 +7356,40 @@ class AlifeMemoryPlugin(BasePlugin):
             raise HTTPException(422, str(exc)) from None
 
     @register.api(method="GET", path="/maintenance/ooc/scan", auth=True)
-    async def api_ooc_scan(self):
+    async def api_ooc_scan(self, include_skipped: bool = False):
         """完整失态扫描结果（只读）：事实与摘要逐条带原因、证据与类型。"""
-        return await self.store.call("ooc_cleanup", False, detail=True)
+        return await self.store.call(
+            "ooc_cleanup",
+            False,
+            detail=True,
+            include_skipped=bool(include_skipped),
+        )
 
     @register.api(method="POST", path="/maintenance/ooc", auth=True)
     async def api_ooc_cleanup(self, request: Request):
         """扫描/清理失态残留：apply=false 只读预览；true 软删（回收站可还原）。"""
         value = await self.body(request, OocCleanup)
-        return await self.store.call("ooc_cleanup", bool(value.apply))
+        return await self.store.call(
+            "ooc_cleanup",
+            bool(value.apply),
+            include_skipped=bool(value.include_skipped),
+        )
+
+    @register.api(method="POST", path="/maintenance/ooc/skip", auth=True)
+    async def api_ooc_skip(self, request: Request):
+        """持久化“保留/跳过”：后续扫描不再显示；记忆变动后重新参与扫描。"""
+        value = await self.body(request, OocSkip)
+        try:
+            await self.store.call(
+                "ooc_skip_set",
+                value.kind,
+                str(value.id).strip(),
+                value.revision,
+                value.decision,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc) or "memory changed") from None
+        return {"ok": True}
 
     @register.api(method="POST", path="/maintenance/ooc/review", auth=True)
     async def api_ooc_review(self, request: Request):

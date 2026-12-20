@@ -3622,6 +3622,7 @@ const oocState = {
   selected: new Set(),
   dismissed: new Set(),
   previews: {},
+  includeSkipped: false,
   busy: false,
 };
 let oocConfirmAction = null;
@@ -3841,6 +3842,9 @@ function oocRenderDetail() {
         " 摘要 · " +
         esc(item.summary.slice(0, 40)) +
         "</h3></div>" +
+        '<div class="ooc-block"><div class="ooc-label">这条摘要（完整）</div><div class="ooc-text">' +
+        esc(item.summary) +
+        "</div></div>" +
         '<div class="ooc-block"><div class="ooc-label">这条摘要为什么会出现在这里</div><div class="ooc-why">' +
         esc(item.why || "") +
         "</div></div>" +
@@ -3857,6 +3861,9 @@ function oocRenderDetail() {
           : '<button class="primary" data-ooc-act="preview" data-ooc-id="' +
             esc(item.id) +
             '">生成改写预览</button>') +
+        '<button data-ooc-act="edit" data-ooc-id="' +
+        esc(item.id) +
+        '">编辑摘要</button>' +
         '<button class="quiet" data-ooc-act="keep" data-ooc-id="' +
         esc(item.id) +
         '">跳过这条</button></div><div class="ooc-note">' +
@@ -3937,21 +3944,35 @@ function oocRenderDetail() {
     b.onclick = () => guard(() => oocDoAction(b.dataset.oocAct, b.dataset.oocId));
   });
 }
+function oocSyncRescanButton() {
+  const button = $("#oocRescanAll");
+  if (!button) return;
+  button.textContent = oocState.includeSkipped
+    ? "隐藏已跳过（默认扫描）"
+    : "再次扫描（包括已跳过）";
+  button.classList.toggle("on", oocState.includeSkipped);
+}
 function oocRender() {
+  oocSyncRescanButton();
   oocRenderStats();
   oocRenderList();
   oocRenderDetail();
 }
 async function oocReload() {
-  const report = await api("/maintenance/ooc/scan");
+  const report = await api("/maintenance/ooc/scan" + (oocState.includeSkipped ? "?include_skipped=1" : ""));
   oocState.items = Array.isArray(report.items) ? report.items : [];
   oocState.previews = {};
+  const present = new Set(oocState.items.map((x) => x.id));
+  for (const id of [...oocState.selected]) {
+    if (!present.has(id)) oocState.selected.delete(id);
+  }
   const visible = oocVisible();
   if (!visible.some((x) => x.id === oocState.currentId)) {
     oocState.currentId = visible[0]?.id || "";
   }
   oocRender();
   const c = oocCounts();
+  const skipped = Number(report.skipped || 0);
   const hint = $("#oocHint");
   if (hint) {
     hint.textContent =
@@ -3963,16 +3984,18 @@ async function oocReload() {
       c.pure +
       " 条 · 混合摘要 " +
       c.mixed +
-      " 条；先逐条确认，或勾选后一键处理（只移入回收站，可还原；永久记忆不处理）";
+      " 条" +
+      (skipped ? " · 已跳过 " + skipped + " 条" : "") +
+      "；先逐条确认，或勾选后一键处理（只移入回收站，可还原；永久记忆不处理）";
   }
 }
 async function oocOpen(filter) {
   const dialog = $("#oocDialog");
   if (!dialog.open) dialog.showModal();
-  oocState.filter = filter || "all";
-  oocState.selected.clear();
+  if (filter) oocState.filter = filter;
   oocState.dismissed.clear();
   oocState.previews = {};
+  oocState.includeSkipped = false;
   oocState.currentId = "";
   oocRender();
   await oocReload();
@@ -3986,13 +4009,28 @@ async function oocTrash(item) {
   });
   toast("已移入回收站（可在回收站还原）");
 }
+async function oocPersistSkip(item, decision) {
+  await api("/maintenance/ooc/skip", {
+    kind: item.kind === "fact" ? "fact" : "archive",
+    id: item.id,
+    revision: Number(item.revision || 0),
+    decision: decision || "keep",
+  });
+}
 async function oocDoAction(act, id) {
   const item = oocState.items.find((x) => x.id === id);
   if (!item) return;
   if (act === "keep") {
+    try {
+      await oocPersistSkip(item, "keep");
+    } catch (e) {
+      toast("这条记忆已变化，正在重新扫描");
+      await oocReload();
+      return;
+    }
     oocState.dismissed.add(id);
     oocState.selected.delete(id);
-    toast("已标记为保留，本条记忆不变");
+    toast("已保留；下次扫描不会再显示（内容变动后会重新检查）");
     oocRender();
     return;
   }
@@ -4238,11 +4276,38 @@ $("#oocClearSel").onclick = () => {
   oocState.selected.clear();
   oocRenderList();
 };
-$("#oocBatchKeep").onclick = () => {
-  oocState.selected.clear();
-  oocRender();
-  toast("已保留所选条目，记忆未改变");
-};
+$("#oocBatchKeep").onclick = () =>
+  guard(async () => {
+    const chosen = [...oocState.selected]
+      .map((id) => oocState.items.find((x) => x.id === id))
+      .filter(Boolean);
+    if (!chosen.length) return toast("先勾选条目");
+    let ok = 0;
+    let failed = 0;
+    for (const item of chosen) {
+      try {
+        await oocPersistSkip(item, "keep");
+        oocState.dismissed.add(item.id);
+        oocState.selected.delete(item.id);
+        ok += 1;
+      } catch (e) {
+        failed += 1;
+      }
+    }
+    oocRender();
+    toast(
+      "已保留 " +
+        ok +
+        " 条，下次扫描不再显示（内容变动后会重新检查）" +
+        (failed ? " · 失败 " + failed : ""),
+    );
+  });
+$("#oocRescanAll").onclick = () =>
+  guard(async () => {
+    oocState.includeSkipped = !oocState.includeSkipped;
+    if (oocState.includeSkipped) oocState.dismissed.clear();
+    await oocReload();
+  });
 $("#oocBatchTrash").onclick = () => oocTrashSelected();
 $("#oocBatchOne").onclick = () => {
   const chosen = [...oocState.selected]
@@ -4268,7 +4333,7 @@ $("#oocConfirmOk").onclick = () =>
     $("#oocConfirm").classList.remove("show");
     if (action) await action();
   });
-$("#oocOpen").onclick = () => guard(() => oocOpen("all"));
+$("#oocOpen").onclick = () => guard(() => oocOpen());
 $("#repairNames").onclick = () =>
   guard(async () => {
     const button = $("#repairNames");
