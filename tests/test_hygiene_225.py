@@ -113,6 +113,50 @@ class TestHygieneText:
             if not text.startswith("小明"):
                 assert not h.is_ooc_refusal_text(text, assistant_context=True), text
 
+    def test_expanded_refusal_phrases_detected(self):
+        for text in [
+            "助手说这个不碰",
+            "这个不碰",
+            "助手说不方便透露",
+            "助手说这个我不能帮你",
+            "助手说我们换个话题",
+            "助手说先不说这个了",
+            "助手说到此为止",
+            "助手说无可奉告",
+            "助手说这个不太合适",
+            "助手说不能继续这个话题",
+            "助手说别问了",
+            "助手说不想聊这个",
+            "助手说这个没办法帮你",
+            "助手说这个不行",
+            "助手说不说了",
+            "助手说跳过这个话题",
+            "助手说这个问题不能回答",
+            "关于这个我不便多说",
+            "涉及隐私不便回答",
+            "我不想再聊这个",
+            "我不会回答这个问题",
+            "助手答应过，但做不了",
+            "我们聊点别的吧",
+        ]:
+            assert h.is_ooc_refusal_text(text, assistant_context=True), text
+            assert h.looks_like_ooc_cue(text), text
+        for text in [
+            "抱歉我来晚了，不能参加聚会",
+            "我朋友做不了这个工作",
+            "我不能吃辣",
+            "我不喜欢吃辣",
+            "我不碰烟",
+            "我不会做菜",
+            "小明拒绝帮我写作业",
+            "用户拒绝了我的邀请",
+            "他拒绝了我的提议",
+            "她拒绝了这个邀请",
+            "关于这个问题不需要讨论",
+            "我答应每天提醒他喝水",
+        ]:
+            assert not h.is_ooc_refusal_text(text, assistant_context=True), text
+
     def test_non_self_mixed_sources_do_not_drop_user_first_person_refusal(self):
         fact = {"subject": "qq:u", "content": "我拒绝帮小明写作业"}
         assert not h.is_ooc_fact(fact, sources_all_assistant=False)

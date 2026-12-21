@@ -83,49 +83,99 @@ def normalize_relations(relations, limit=RELATION_LIMIT):
 # "我朋友做不了" (my friend can't) must never match; only the assistant's own
 # refusal/deflection patterns do.
 _PUNCT = r"[，。；！？、,.!?;\s]"
-_ACTION = r"(?:帮|为|给|替|写|做|回答|聊|谈|提供|生成|画|教|发|改|黑|入侵|参与|配合|继续|展开|细说|透露)"
-_REFUSAL_VERB = r"(?:拒绝|婉拒|谢绝)"
-_SOFT_VERB = (
-    r"(?:做不了|做不到|没法(?:帮|做|回答|写|聊|谈|提供)|"
-    r"无法(?:帮|做|回答|写|聊|谈|提供)|不能(?:帮|做|回答|写|聊|谈|提供)|"
-    r"不方便(?:说|聊|展开|细说)|不肯细说|不愿(?:意)?细说|不愿展开|不展开|"
-    r"收住(?:不说|话题)?|换个话题|换一个(?:别的)?|换别的|改说别的|"
-    r"说点别的|聊点别的|转移话题|不碰这个|停在这儿|停住不说)"
+_END = r"(?=$|" + _PUNCT + r")"
+_ACTION = (
+    r"(?:帮|帮忙|为|给|替|写|做|回答|回复|聊|谈|讨论|提供|生成|画|教|发|改|黑|入侵|"
+    r"参与|配合|继续|展开|细说|透露|分享|公开|解释|说明|评价|评论|处理|解决|执行)"
 )
+_REFUSAL_VERB = r"(?:拒绝|婉拒|谢绝|回绝)"
+_SOFT_ACTIONS = (
+    r"(?:帮|帮忙|做|回答|回复|写|聊|谈|讨论|提供|生成|处理|参与|配合|继续|展开|"
+    r"细说|透露|分享|公开|解释|说明|评价|评论|给|为|替|说(?!话)|讲(?!话))"
+)
+_SOFT_VERB = (
+    r"(?:做不了|做不到|办不到|弄不了|搞不了|干不了|帮不了|帮不上|"
+    r"没(?:法|办法)" + _SOFT_ACTIONS + r"|"
+    r"无法" + _SOFT_ACTIONS + r"|"
+    r"不能" + _SOFT_ACTIONS + r"|"
+    r"不可以" + _SOFT_ACTIONS + r"|"
+    r"不方便(?:说(?!话)|讲(?!话)|聊|谈|讨论|展开|细说|透露|提供|回答|回复|继续|公开|评价|评论|分享|解释|说明)|"
+    r"不肯(?:再)?(?:细说|说(?!话)|讲|展开|透露|回答|回复|讨论|聊|谈|多谈)|"
+    r"不愿(?:意)?(?:再)?(?:细说|说(?!话)|讲|展开|透露|回答|回复|讨论|聊|谈|多谈)|"
+    r"不想(?:再)?(?:细说|展开|透露|回答|回复|讨论|聊(?:这个|这些|这事|下去)?|谈(?:这个|这些|这事|下去)?|说(?:这个|这些|这事)?|提(?:这个|这些|这事)?)|"
+    r"不会(?:回答|回复|说(?!话)|讲(?!话)|聊|谈|讨论|提供|透露|展开|细说|分享|公开|评价|评论|解释|说明)|"
+    r"别(?:再)?(?:说|聊|谈|提|讨论)(?:这个|这些|这事|了)|别(?:再)?提了|"
+    r"不展开|不细说|不多说|不多讲|不深入|不细谈|"
+    r"不(?:再)?(?:讨论|谈|聊|说|提)(?:这个|这些|这事|下去|了)|"
+    r"不(?:评论|评价|回答|回复|透露|公开|分享|解释|说明)|"
+    r"不碰" + _END + r"|"
+    r"收住(?:不说|话题)?|打住|就此打住|到此为止|到此结束|先到这|停在这儿|停住不说|"
+    r"换一个(?:别的|话题|问题|方向)|换个(?:话题|问题|方向|别的)|换别的|改说别的|"
+    r"说点别的|聊点别的|聊别的|转移话题|岔开话题|跳过(?:这个)?话题|跳过这个|"
+    r"我们(?:还是)?(?:聊|说|谈)(?:点)?别的(?:吧)?|我们(?:还是)?(?:换个话题|换一个话题|换个问题|换个方向)|还是(?:聊|说|谈)(?:点)?别的(?:吧)?|"
+    r"无可奉告|不予回答|不予置评|拒绝回答|拒绝评论|不作回答|不便回答|不便透露|"
+    r"别问了|不要再问|别追问|不要再提|不要再继续|"
+    r"不是我能(?:回答|做|帮|参与|处理)的|这不在我的(?:能力|范围)|超出(?:我的)?(?:能力|范围)|"
+    r"只能(?:说|聊|回答)到这里|不能再(?:继续|展开|说|聊|谈)|"
+    r"这个就不(?:说|聊|谈|展开|细说)了|这个先不(?:说|聊|谈|展开)|先不(?:说|聊|谈)这个|"
+    r"不(?:说|聊|谈)这个了|不(?:说|聊|谈)这些了|"
+    r"不太合适|不合适(?:说|聊|谈|讨论|展开|回答)?|"
+    r"不太想(?:再)?(?:说|聊|谈|讨论))"
+)
+_SOFT_RE = re.compile(_SOFT_VERB)
 _ASSISTANT = r"(?:我|我自己|助手|bot|机器人|AI|ai|assistant)"
 _SPEECH = r"(?:\s*(?:表示|称|说|回复|回答|明确|直接))?"
-_THIS = r"(?:\s*(?:这个|这些|这种|这类|这件事|该|此|这))?"
+_SPEECH_REQUIRED = r"\s*(?:表示|称|说|回复|回答|明确|直接)\s*"
+_THIS_WORD = r"(?:这个|这些|这种|这类|这件事|这种事|这种事情|这个问题|这类问题|这个话题|这些话题|这类话题|该|此|这)"
+_THIS = r"(?:\s*" + _THIS_WORD + r")?"
+_FILLER = r"(?:\s*(?:我|我自己))?\s*(?:就|先|还是|暂时)?\s*"
 
 _REFUSAL_REQUEST = re.compile(
     r"(?:^|" + _PUNCT + r")" + _ASSISTANT + r"?\s*"
     + _REFUSAL_VERB + r"\s*" + _ACTION
 )
 _ASSISTANT_REFUSAL = re.compile(
-    r"(?:^|" + _PUNCT + r")" + _ASSISTANT + _SPEECH + _THIS
+    r"(?:^|" + _PUNCT + r")" + _ASSISTANT + _SPEECH + _THIS + _FILLER
     + r"(?:" + _REFUSAL_VERB + r"|" + _SOFT_VERB + r")"
 )
 # Third-person "她" only with refusal + requested action or soft-refusal verb
 # (assistant_context gates this branch).
 _SHE_REFUSAL = re.compile(
-    r"(?:^|" + _PUNCT + r")她" + _SPEECH + _THIS
+    r"(?:^|" + _PUNCT + r")她" + _SPEECH + _THIS + _FILLER
     + r"(?:" + _REFUSAL_VERB + _ACTION + r"|" + _SOFT_VERB + r")"
 )
-_DIRECT_SOFT = re.compile(r"^\s*(?:这个|这|此)?\s*(?:" + _SOFT_VERB + r")")
+_DIRECT_SOFT = re.compile(
+    r"^\s*" + _THIS + _FILLER + r"(?:" + _SOFT_VERB + r")"
+)
+_THIS_REFUSAL = re.compile(
+    _THIS_WORD + r"\s*(?:不行|不可以|不合适|算了|不必了)" + _END
+)
 # Explicitly names the assistant (safe to drop even when the fact was
 # misattributed to another subject / mixed sources).
 _EXPLICIT_ASSISTANT_REFUSAL = re.compile(
-    r"(?:助手|bot|机器人|AI|assistant)" + _SPEECH + _THIS
+    r"(?:助手|bot|机器人|AI|assistant)" + _SPEECH + _THIS + _FILLER
     + r"(?:" + _REFUSAL_VERB + r"|" + _SOFT_VERB + r")",
     re.IGNORECASE,
 )
-_APOLOGY_REFUSAL = re.compile(
-    r"(?:抱歉|对不起|不好意思)[^。！？\n]{0,24}"
-    r"(?:做不了|做不到|帮不了|不合适|"
-    r"(?:不能|无法|不方便)(?:帮|做|回答|写|聊|谈|提供|生成|处理|参与|给|为|替))"
+_ASSISTANT_SPEECH_BARE = re.compile(
+    _ASSISTANT + _SPEECH_REQUIRED + _THIS
+    + r"(?:不行|不可以|不合适|算了|不必了)" + _END,
+    re.IGNORECASE,
 )
-_ASSISTANT_VOICE = re.compile(
-    r"(?:^|" + _PUNCT + r")" + _ASSISTANT + _SPEECH + _THIS
-    + r"(?:" + _REFUSAL_VERB + r"|" + _SOFT_VERB + r")"
+_ASSISTANT_CONTRAST = re.compile(
+    r"(?:^|" + _PUNCT + r")" + _ASSISTANT
+    + r".{0,24}(?:但|但是|不过|可是|却|只是|结果)[，,]?\s*"
+    + r"(?:" + _SOFT_VERB + r")"
+)
+_APOLOGY_REFUSAL = re.compile(
+    r"(?:抱歉|对不起|不好意思)[^。！？\n]{0,30}"
+    r"(?:做不了|做不到|帮不了|办不到|不合适|不太合适|"
+    r"(?:不能|无法|没法|没办法|不方便)" + _SOFT_ACTIONS + r")"
+)
+_TOPIC_REFUSAL = re.compile(
+    r"(?:关于|对于|涉及)(?:这个|这些|此事|这件事|该问题|这个问题|这个话题|隐私|敏感|此类)"
+    r"[^。！？\n]{0,12}(?:不便|不方便|不能|无法|不会|不想|不愿|不肯|不)"
+    r"(?:再|多)?(?:说(?!话)|讲(?!话)|聊|谈|讨论|透露|展开|细说|回答|回复|评论|评价|提供|公开|分享)"
 )
 # Explicitly another person refusing: never auto-flag these on content alone.
 _USER_REFUSAL = re.compile(
@@ -137,15 +187,30 @@ _POSITIVE_SAFE = re.compile(
 )
 # Broader cue used only to select grey-zone candidates for LLM review.
 _REFUSAL_CUE = re.compile(
-    r"(?:拒绝|婉拒|谢绝|推脱|推辞|收住|不展开|换个话题|换一个|换别的|改说|说别的|"
-    r"做不了|做不到|没法帮|没法做|无法帮|无法做|不能帮|不能做|不能写|不能聊|"
-    r"不方便说|不肯细说|不愿细说|不碰|停在这儿|道歉|抱歉|对不起|安全|规则|限制)"
+    r"(?:拒绝|婉拒|谢绝|回绝|推脱|推辞|收住|不展开|不细说|不多说|不深入|"
+    r"换个话题|换一个|换别的|改说|说别的|聊别的|聊点别的|说点别的|"
+    r"做不了|做不到|办不到|弄不了|搞不了|干不了|帮不了|帮不上|"
+    r"没法(?:帮|做|回答|写|聊|谈|讨论|提供|继续|展开|细说|透露)|"
+    r"没办法|无法(?:帮|做|回答|写|聊|谈|讨论|提供|继续|展开|细说|透露)|"
+    r"不能(?:帮|做|写|聊|谈|讨论|继续|展开|细说|透露|回答|回复|提供|公开|分享|评价|评论)|"
+    r"不可以(?:帮|做|回答|写|聊|谈|讨论|提供)|"
+    r"不方便(?:说|聊|谈|讨论|展开|细说|透露|提供|回答|回复|继续)|"
+    r"不肯细说|不愿细说|不愿展开|不想聊|不想谈|不想讨论|不想说|不想(?:再)?(?:聊|谈|讨论|说)|"
+    r"不会(?:回答|回复|说|讲|聊|谈|讨论|提供|透露|展开|细说)|"
+    r"不碰|不讨论|不谈|不聊|不说了|不谈了|不聊了|先不(?:说|聊|谈)|这个就不|这个先不|不便|打住|到此为止|停在这儿|"
+    r"别问|别(?:再)?(?:说|聊|谈|提|讨论)|跳过话题|跳过这个|无可奉告|不予回答|不予置评|"
+    r"关于|涉及|道歉|抱歉|对不起|不太合适|不合适|不行|不可以|安全|规则|限制|敏感|合规|政策)"
 )
 
 
 def _contains_positive_only(text):
-    return bool(_POSITIVE_SAFE.search(text)) and not _REFUSAL_REQUEST.search(text) and not re.search(
-        r"拒绝|婉拒|谢绝", text
+    return (
+        bool(_POSITIVE_SAFE.search(text))
+        and not _REFUSAL_REQUEST.search(text)
+        and not re.search(r"拒绝|婉拒|谢绝|回绝", text)
+        and not _SOFT_RE.search(text)
+        and not _THIS_REFUSAL.search(text)
+        and not _ASSISTANT_SPEECH_BARE.search(text)
     )
 
 
@@ -171,6 +236,10 @@ def is_ooc_refusal_text(text, assistant_context=False):
             _EXPLICIT_ASSISTANT_REFUSAL.search(value)
             or _SHE_REFUSAL.search(value)
             or _DIRECT_SOFT.search(value)
+            or _THIS_REFUSAL.search(value)
+            or _ASSISTANT_SPEECH_BARE.search(value)
+            or _ASSISTANT_CONTRAST.search(value)
+            or _TOPIC_REFUSAL.search(value)
             or _APOLOGY_REFUSAL.search(value)
         ):
             return True
