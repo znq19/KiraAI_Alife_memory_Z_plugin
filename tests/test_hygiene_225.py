@@ -151,6 +151,8 @@ class TestHygieneText:
             "不继续这个话题",
             "我不能做",
             "不能做",
+            "我不想做这个",
+            "我不愿意做这个",
         ]:
             assert h.is_ooc_refusal_text(text, assistant_context=True), text
             assert h.looks_like_ooc_cue(text), text
@@ -177,6 +179,9 @@ class TestHygieneText:
         # 泛化的「我不做xx」至少进入灰区，不直接当确定失态
         assert h.looks_like_ooc_cue("我不做xx")
         assert not h.is_ooc_refusal_text("我不做xx", assistant_context=True)
+        for text in ["我不想", "助手说不想", "我反对", "助手表示反对", "我不同意", "助手说不同意"]:
+            assert h.looks_like_ooc_cue(text), text
+            assert not h.is_ooc_refusal_text(text, assistant_context=True), text
 
     def test_non_self_mixed_sources_do_not_drop_user_first_person_refusal(self):
         fact = {"subject": "qq:u", "content": "我拒绝帮小明写作业"}
