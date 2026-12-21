@@ -348,6 +348,7 @@ class OocCleanup(Strict):
     """维护面板：扫描/清理失态残留。apply=False 为只读预览。"""
 
     apply: bool = False
+    include_skipped: bool = False
 
 
 class IdentityLink(Strict):
@@ -384,6 +385,15 @@ class OocReview(Strict):
     """维护面板：灰区事实审计复核；ids 为空=按批处理全部灰区。"""
 
     ids: list[Short] = Field(default_factory=list, max_length=50)
+
+
+class OocSkip(Strict):
+    """维护面板：持久化“保留/跳过”，下次扫描不再显示（内容变动后重新出现）。"""
+
+    kind: Literal["fact", "archive"]
+    id: Short
+    revision: int = Field(ge=0)
+    decision: Literal["keep", "skip"] = "keep"
 
 
 class ArchiveCleanup(Strict):

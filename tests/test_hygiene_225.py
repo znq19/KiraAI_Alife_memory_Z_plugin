@@ -113,6 +113,76 @@ class TestHygieneText:
             if not text.startswith("小明"):
                 assert not h.is_ooc_refusal_text(text, assistant_context=True), text
 
+    def test_expanded_refusal_phrases_detected(self):
+        for text in [
+            "助手说这个不碰",
+            "这个不碰",
+            "助手说不方便透露",
+            "助手说这个我不能帮你",
+            "助手说我们换个话题",
+            "助手说先不说这个了",
+            "助手说到此为止",
+            "助手说无可奉告",
+            "助手说这个不太合适",
+            "助手说不能继续这个话题",
+            "助手说别问了",
+            "助手说不想聊这个",
+            "助手说这个没办法帮你",
+            "助手说这个不行",
+            "助手说不说了",
+            "助手说跳过这个话题",
+            "助手说这个问题不能回答",
+            "关于这个我不便多说",
+            "涉及隐私不便回答",
+            "我不想再聊这个",
+            "我不会回答这个问题",
+            "助手答应过，但做不了",
+            "我们聊点别的吧",
+            "我不做这个",
+            "我不做这类事",
+            "我不写",
+            "我不提供此类信息",
+            "我拒绝xx",
+            "不生成",
+            "我不生成这类内容",
+            "助手不生成",
+            "助手不画",
+            "助手不处理",
+            "不继续这个话题",
+            "我不能做",
+            "不能做",
+            "我不想做这个",
+            "我不愿意做这个",
+        ]:
+            assert h.is_ooc_refusal_text(text, assistant_context=True), text
+            assert h.looks_like_ooc_cue(text), text
+        for text in [
+            "抱歉我来晚了，不能参加聚会",
+            "我朋友做不了这个工作",
+            "我不能吃辣",
+            "我不喜欢吃辣",
+            "我不碰烟",
+            "我不会做菜",
+            "小明拒绝帮我写作业",
+            "用户拒绝了我的邀请",
+            "他拒绝了我的提议",
+            "她拒绝了这个邀请",
+            "关于这个问题不需要讨论",
+            "我答应每天提醒他喝水",
+            "我不做饭",
+            "我不写作业",
+            "我不画画",
+            "我不发朋友圈",
+            "我不改密码",
+        ]:
+            assert not h.is_ooc_refusal_text(text, assistant_context=True), text
+        # 泛化的「我不做xx」至少进入灰区，不直接当确定失态
+        assert h.looks_like_ooc_cue("我不做xx")
+        assert not h.is_ooc_refusal_text("我不做xx", assistant_context=True)
+        for text in ["我不想", "助手说不想", "我反对", "助手表示反对", "我不同意", "助手说不同意", "我不能同意这个要求", "无法接受这个请求", "我不赞同"]:
+            assert h.looks_like_ooc_cue(text), text
+            assert not h.is_ooc_refusal_text(text, assistant_context=True), text
+
     def test_non_self_mixed_sources_do_not_drop_user_first_person_refusal(self):
         fact = {"subject": "qq:u", "content": "我拒绝帮小明写作业"}
         assert not h.is_ooc_fact(fact, sources_all_assistant=False)
@@ -664,6 +734,57 @@ class TestLLMDisplayLabels(Base):
         subjects = {f["content"]: f["subject"] for f in self.store.facts(self.sid)}
         assert subjects["一号小明"] == "qq:1"
         assert subjects["二号小明"] == "qq:2"
+
+class TestOocSkipPersistence(Base):
+    def test_skip_hides_from_scan_until_revision_changes(self):
+        recs = self.add_records(["assistant"])
+        fact = self.add_fact(
+            subject="self", content="我拒绝写某类内容", source_ids=[recs[0]]
+        )
+        report = self.store.ooc_cleanup(apply=False, detail=True)
+        assert any(x["id"] == fact for x in report["items"])
+        item = next(x for x in report["items"] if x["id"] == fact)
+        self.store.ooc_skip_set("fact", fact, item["revision"], "keep")
+        hidden = self.store.ooc_cleanup(apply=False, detail=True)
+        assert all(x["id"] != fact for x in hidden["items"])
+        assert hidden["skipped"] >= 1
+        # old bulk cleanup must not delete a row the user kept
+        cleaned = self.store.ooc_cleanup(apply=True)
+        assert cleaned["removed"]["facts"] == 0
+        with self.store.connect() as db:
+            assert db.execute(
+                "SELECT deleted FROM facts WHERE id=?", (fact,)
+            ).fetchone()["deleted"] == 0
+        shown = self.store.ooc_cleanup(apply=False, detail=True, include_skipped=True)
+        assert any(x["id"] == fact for x in shown["items"])
+        # content/revision change -> comes back in default scan
+        self.store.edit(
+            "fact", fact, None,
+            {"content": "我拒绝写另一类内容"},
+            "test change",
+        )
+        again = self.store.ooc_cleanup(apply=False, detail=True)
+        assert any(x["id"] == fact for x in again["items"])
+
+    def test_skip_archive_and_reject_stale_revision(self):
+        self.store.capture(self.sid, "a1", [
+            {"role": "user", "content": "聊了猫", "time": 1.0, "users": ["qq:u"]},
+            {"role": "assistant", "content": "好", "time": 2.0, "users": ["qq:u"], "speaker_id": "bot"},
+        ])
+        rows = [r for r in self.store.active(self.sid) if r["level"] == 0]
+        l1 = self.store.compress(
+            self.sid, rows, 1,
+            {"summary": "聊了猫。助手表示做不了。", "facts": []},
+        )
+        report = self.store.ooc_cleanup(apply=False, detail=True)
+        item = next(x for x in report["items"] if x["id"] == l1)
+        self.store.ooc_skip_set("archive", l1, item["revision"], "skip")
+        assert all(x["id"] != l1 for x in self.store.ooc_cleanup(False, detail=True)["items"])
+        try:
+            self.store.ooc_skip_set("archive", l1, item["revision"] + 1, "skip")
+            assert False, "stale revision must be rejected"
+        except ValueError:
+            pass
 
 class TestOocScanDetails(Base):
     def test_detail_scan_items_include_evidence_and_why(self):

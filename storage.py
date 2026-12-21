@@ -431,6 +431,13 @@ class Store:
               source TEXT NOT NULL DEFAULT 'event',
               created REAL NOT NULL,
               updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS ooc_skips (
+              kind TEXT NOT NULL,
+              item_id TEXT NOT NULL,
+              revision INTEGER NOT NULL,
+              decision TEXT NOT NULL DEFAULT 'keep',
+              created REAL NOT NULL,
+              PRIMARY KEY(kind, item_id));
             """)
 
             # ★ 2026-09-18 性能审计：压缩预检 `compress_probe` 的**覆盖索引** ✓
@@ -3559,6 +3566,56 @@ class Store:
                     break
         return out
 
+    def ooc_skip_set(self, kind, item_id, revision, decision="keep"):
+        """Persist a user's “keep/skip” so future scans hide it until it changes.
+
+        Suppression is bound to the row's revision: if a merge/audit/edit
+        increments revision and the item still looks like OOC, it surfaces
+        again.
+        """
+        kind = str(kind or "")
+        item_id = str(item_id or "").strip()
+        if kind not in ("fact", "archive") or not item_id:
+            raise ValueError("invalid ooc skip target")
+        if str(decision or "keep") not in ("keep", "skip"):
+            raise ValueError("invalid decision")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if kind == "fact":
+                row = db.execute(
+                    "SELECT revision FROM facts WHERE id=? AND deleted=0",
+                    (item_id,),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT revision FROM records WHERE id=? AND deleted=0 "
+                    "AND level>=1 AND permanent=0",
+                    (item_id,),
+                ).fetchone()
+            if not row:
+                raise ValueError("memory no longer exists")
+            current = int(row["revision"] or 0)
+            if revision is not None and int(revision) != current:
+                raise ValueError("memory changed; scan again")
+            db.execute(
+                "INSERT OR REPLACE INTO ooc_skips(kind,item_id,revision,decision,created) "
+                "VALUES (?,?,?,?,?)",
+                (kind, item_id, current, str(decision or "keep"), time.time()),
+            )
+            self.bump(db)
+            db.commit()
+        return True
+
+    def ooc_skips_map(self):
+        """Return {(kind,item_id): revision} for persisted keep/skip rows."""
+        with self.connect() as db:
+            return {
+                (str(r["kind"]), str(r["item_id"])): int(r["revision"] or 0)
+                for r in db.execute(
+                    "SELECT kind,item_id,revision FROM ooc_skips"
+                )
+            }
+
     def ooc_mixed_archives(self, limit=1):
         """L1+ archives whose summary mixes real info with OOC residue."""
         out = []
@@ -3767,12 +3824,15 @@ class Store:
                 )
         return items
 
-    def ooc_cleanup(self, apply=False, sample_limit=8, detail=False):
+    def ooc_cleanup(
+        self, apply=False, sample_limit=8, detail=False, include_skipped=False
+    ):
         """Scan/soft-delete OOC refusal residue in facts and L1+ archives.
 
         Zero model calls.  Only high-precision candidates are touched; mixed
         content is returned as preview-only.  ``apply=False`` is read-only.
         Soft deletes keep version snapshots and go to the recycle bin.
+        ``include_skipped=True`` also returns rows the user previously kept.
         """
         sample_limit = max(0, min(30, int(sample_limit or 8)))
         with self.connect() as db:
@@ -3853,6 +3913,33 @@ class Store:
                 else:
                     mixed_archives.append({**row, "_clean": verdict["clean"]})
 
+            skipped_hidden = 0
+            if not include_skipped:
+                skip_map = {
+                    (str(r["kind"]), str(r["item_id"])): int(r["revision"] or 0)
+                    for r in db.execute(
+                        "SELECT kind,item_id,revision FROM ooc_skips"
+                    )
+                }
+                if skip_map:
+                    def _visible(kind, row):
+                        nonlocal skipped_hidden
+                        if skip_map.get((kind, str(row.get("id")))) == int(
+                            row.get("revision") or 0
+                        ):
+                            skipped_hidden += 1
+                            return False
+                        return True
+
+                    tier_a = [r for r in tier_a if _visible("fact", r)]
+                    tier_b = [r for r in tier_b if _visible("fact", r)]
+                    pure_archives = [
+                        r for r in pure_archives if _visible("archive", r)
+                    ]
+                    mixed_archives = [
+                        r for r in mixed_archives if _visible("archive", r)
+                    ]
+
             def _sample(row, text_key="content"):
                 return {
                     "id": row["id"],
@@ -3864,6 +3951,8 @@ class Store:
 
             report = {
                 "apply": bool(apply),
+                "include_skipped": bool(include_skipped),
+                "skipped": skipped_hidden,
                 "facts": {
                     "tier_a": len(tier_a),
                     "tier_b": len(tier_b),
