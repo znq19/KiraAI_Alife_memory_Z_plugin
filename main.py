@@ -990,6 +990,8 @@ class AlifeMemoryPlugin(BasePlugin):
         self.migration_blocked = False
         self.migration_note = ""
         self.migration_task = None
+        self._bg_tasks = set()
+        self._closing = False
         self.identity_report = {}
         self.identity_settled = True
         self.name_refresh_lock = asyncio.Lock()
@@ -1392,18 +1394,17 @@ class AlifeMemoryPlugin(BasePlugin):
         #   （可选回调 + 内部全包异常 ✓ 绝不影响压缩本身 ✓）
         self.engine.on_compressed = self._on_compressed
         if self._identity_rescan_sessions:
-            asyncio.create_task(self._rescan_duplicates_after_identity())
+            self._spawn(self._rescan_duplicates_after_identity())
         # 后台迁移：不阻塞插件加载；迁移期间记忆功能由 migration_blocked 暂停。
-        self.migration_task = asyncio.create_task(self.migrate())
-        asyncio.create_task(self.build_search_index())
+        self.migration_task = self._spawn(self.migrate(), track=False)
+        self.migration_task.add_done_callback(_log_migration_failure)
         # 安静的会话（尤其迁移进来的旧会话）没有对话轮 ✗ 触发不到自动压缩 ✓
         # ⇒ 启动时补扫一次 ✓（2026-09-17 ✓）
-        asyncio.create_task(self.queue_compress_all())
+        self._spawn(self.queue_compress_all())
         # ⚠️ 不能只靠"启动时扫一遍" ✗✓ —— 那样等于"**要重启才会安排**" ✓
         # （2026-09-17 用户："为什么要重启才安排，你不觉得这个逻辑非常怪吗" ✓ 说得对 ✓）
         # 改成常驻周期兜底 ✓：不问骰子 ✓ 每 15 分钟保证扫一次 ✓
-        asyncio.create_task(self._compress_sweep_loop())
-        self.migration_task.add_done_callback(_log_migration_failure)
+        self._spawn(self._compress_sweep_loop())
         try:
             await self.refresh_bootstrap_review()
         except Exception:
@@ -1429,6 +1430,9 @@ class AlifeMemoryPlugin(BasePlugin):
         except Exception:
             logger.exception("[记忆·Z] 历史工具记录清理未完成，可稍后在后台任务页重试")
         await self.engine.start()
+        # 检索索引重算放到启动完成后（否则旧索引全表清零会长时间占写锁，
+        # 和初始化/引擎启动的写入撞出 "database is locked"）。
+        self._spawn(self.build_search_index())
         # ★ 2026-10-15（用户实拍"模型列表不全"）：把"框架此刻给了哪些提供商/几个模型"
         #   写进**服务端日志** ✓（面板里一个字节都不加 ✓ 与页脚版本号一样，属正常运行信息 ✓）
         #   ⇒ 若这里就没有你 WebUI 里的那一家 ⇒ 是框架运行时没给；若有 ⇒ 才轮到前端 ✗
@@ -1485,12 +1489,28 @@ class AlifeMemoryPlugin(BasePlugin):
         if self.migration_task is not None:
             await asyncio.gather(self.migration_task, return_exceptions=True)
 
+    def _spawn(self, coro, track=True):
+        """Start a background task and keep a handle so reload cancels it."""
+        task = asyncio.create_task(coro)
+        if track:
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        return task
+
     async def terminate(self):
-        task = self.migration_task
-        if task is not None and not task.done():
+        self._closing = True
+        tasks = []
+        if self.migration_task is not None and not self.migration_task.done():
+            tasks.append(self.migration_task)
+        for task in list(self._bg_tasks):
+            if not task.done():
+                tasks.append(task)
+        for task in tasks:
             task.cancel()
+        if tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+                await asyncio.gather(*tasks, return_exceptions=True)
+        self._bg_tasks.clear()
         if self.engine:
             await self.engine.stop()
 
@@ -2144,7 +2164,7 @@ class AlifeMemoryPlugin(BasePlugin):
         """后台把检索索引补齐（存量用户首次升级时用；不阻塞启动）。"""
         await self.scrub_capture_text()
         # ★ 冷归档（P7）：启动后就搬 ⇒ 不等"第一次对话"（用户无感知 ✓ 不阻塞启动 ✓）
-        asyncio.create_task(self._cold_auto_at_start())
+        self._spawn(self._cold_auto_at_start())
         await self.backfill_time_provenance()
         if self.store.search_index_state() == "unavailable":
             logger.info("[记忆·Z] 本机 SQLite 无 FTS5，检索走全表（功能不受影响）")
@@ -3442,12 +3462,12 @@ class AlifeMemoryPlugin(BasePlugin):
             return
         _q = " ".join(capture_text(text_of(_m)) for _m in event_messages(event))
         # JEV（要花钱的决策调用）另受每会话预算限制；启发层预热不受影响 ✓
-        asyncio.create_task(
+        self._spawn(
             self.prewarm(sid, user_ids(event), cfg.recall_scope, query=_q, cfg=cfg)
         )
         # ★ 冷归档（P7）：长会话的兜底 —— 启动已跑过一次，这里按 6 小时节流补跑 ✓
         #   （内部节流 ✓ 真正干活在线程里 ✓ ⇒ **不阻塞对话** ✓）
-        asyncio.create_task(self._cold_auto_once())
+        self._spawn(self._cold_auto_once())
 
     @on.llm_request(priority=_PRIORITY_MEDIUM)
     async def capture_injected_early(self, event, req: LLMRequest, *_):

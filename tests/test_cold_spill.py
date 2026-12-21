@@ -191,7 +191,7 @@ def test_cold_auto_is_wired_and_nonblocking():
     """自动冷归档：必须在 ✓ 受两个开关控制 ✓ 且**不阻塞对话**（create_task 而非 await ✓）"""
     m = (ROOT / "main.py").read_text(encoding="utf-8")
     assert "async def _cold_auto_once(self" in m, "缺少自动执行方法 ✗"
-    assert "create_task(self._cold_auto_once())" in m, "自动执行没有触发点 ✗"
+    assert "_spawn(self._cold_auto_once())" in m, "自动执行没有触发点 ✗"
     seg = m[m.index("async def _cold_auto_once"):]
     seg = seg[:seg.index("def _cold_path_of")]
     for need, why in (("cold_archive_enabled", "总开关"), ("cold_archive_auto", "自动开关"),
@@ -214,7 +214,7 @@ def test_cold_auto_runs_at_startup():
     """按用户要求：**启动后就搬** ⇒ 启动触发必须在；消息到达只作长会话兜底 ✓"""
     m = (ROOT / "main.py").read_text(encoding="utf-8")
     assert "async def _cold_auto_at_start(self" in m, "缺启动自动执行 ✗"
-    assert "create_task(self._cold_auto_at_start())" in m, "启动时没有触发 ✗"
+    assert "_spawn(self._cold_auto_at_start())" in m, "启动时没有触发 ✗"
     i = m.index("async def build_search_index")
     assert "_cold_auto_at_start" in m[i : i + 1000], "启动任务应挂在 build_search_index（存量升级用）✓"
     seg = m[m.index("async def _cold_auto_at_start"):]
