@@ -179,7 +179,7 @@ class TestHygieneText:
         # 泛化的「我不做xx」至少进入灰区，不直接当确定失态
         assert h.looks_like_ooc_cue("我不做xx")
         assert not h.is_ooc_refusal_text("我不做xx", assistant_context=True)
-        for text in ["我不想", "助手说不想", "我反对", "助手表示反对", "我不同意", "助手说不同意"]:
+        for text in ["我不想", "助手说不想", "我反对", "助手表示反对", "我不同意", "助手说不同意", "我不能同意这个要求", "无法接受这个请求", "我不赞同"]:
             assert h.looks_like_ooc_cue(text), text
             assert not h.is_ooc_refusal_text(text, assistant_context=True), text
 
