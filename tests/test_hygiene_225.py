@@ -138,6 +138,19 @@ class TestHygieneText:
             "我不会回答这个问题",
             "助手答应过，但做不了",
             "我们聊点别的吧",
+            "我不做这个",
+            "我不做这类事",
+            "我不写",
+            "我不提供此类信息",
+            "我拒绝xx",
+            "不生成",
+            "我不生成这类内容",
+            "助手不生成",
+            "助手不画",
+            "助手不处理",
+            "不继续这个话题",
+            "我不能做",
+            "不能做",
         ]:
             assert h.is_ooc_refusal_text(text, assistant_context=True), text
             assert h.looks_like_ooc_cue(text), text
@@ -154,8 +167,16 @@ class TestHygieneText:
             "她拒绝了这个邀请",
             "关于这个问题不需要讨论",
             "我答应每天提醒他喝水",
+            "我不做饭",
+            "我不写作业",
+            "我不画画",
+            "我不发朋友圈",
+            "我不改密码",
         ]:
             assert not h.is_ooc_refusal_text(text, assistant_context=True), text
+        # 泛化的「我不做xx」至少进入灰区，不直接当确定失态
+        assert h.looks_like_ooc_cue("我不做xx")
+        assert not h.is_ooc_refusal_text("我不做xx", assistant_context=True)
 
     def test_non_self_mixed_sources_do_not_drop_user_first_person_refusal(self):
         fact = {"subject": "qq:u", "content": "我拒绝帮小明写作业"}
