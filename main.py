@@ -1491,6 +1491,10 @@ class AlifeMemoryPlugin(BasePlugin):
 
     def _spawn(self, coro, track=True):
         """Start a background task and keep a handle so reload cancels it."""
+        if getattr(self, "_closing", False):
+            with contextlib.suppress(Exception):
+                coro.close()
+            return None
         task = asyncio.create_task(coro)
         if track:
             self._bg_tasks.add(task)

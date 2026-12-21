@@ -968,10 +968,12 @@ class Store:
         # 会撞 SQLITE_BUSY/“database is locked”而把插件初始化搞失败。
         batch = 200
         with self.connect() as db:
+            last = 0
             while True:
                 rows = db.execute(
-                    "SELECT rowid FROM records WHERE search_body<>'' LIMIT ?",
-                    (batch,),
+                    "SELECT rowid FROM records WHERE rowid>? AND search_body<>'' "
+                    "ORDER BY rowid LIMIT ?",
+                    (last, batch),
                 ).fetchall()
                 if not rows:
                     break
@@ -980,6 +982,7 @@ class Store:
                     [(r["rowid"],) for r in rows],
                 )
                 db.commit()
+                last = rows[-1]["rowid"]
             db.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES ('search_index_scheme',?)",
                 (SEARCH_INDEX_SCHEME,),
