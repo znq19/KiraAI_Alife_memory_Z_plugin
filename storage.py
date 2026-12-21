@@ -254,16 +254,27 @@ class Store:
         self._identity_links = None     # None=未知；False=无组无别名（热路径快退）
 
     async def call(self, method, *args, **kwargs):
-        operation = asyncio.create_task(
-            asyncio.to_thread(getattr(self, method), *args, **kwargs)
-        )
-        try:
-            return await asyncio.shield(operation)
-        except asyncio.CancelledError:
-            # Cancelling a coroutine does not stop its SQLite worker thread.
-            # Join it before reload may open the same database with a new engine.
-            await asyncio.gather(operation, return_exceptions=True)
-            raise
+        # SQLite "database is locked" is transient (WAL + busy_timeout still
+        # surfaces it on lock-upgrade deadlocks / long batch transactions).
+        # Retrying here keeps startup and background workers from failing
+        # outright or leaving the plugin stuck in a failed-initialize state.
+        attempts = 4
+        for attempt in range(attempts):
+            operation = asyncio.create_task(
+                asyncio.to_thread(getattr(self, method), *args, **kwargs)
+            )
+            try:
+                return await asyncio.shield(operation)
+            except asyncio.CancelledError:
+                # Cancelling a coroutine does not stop its SQLite worker thread.
+                # Join it before reload may open the same database with a new engine.
+                await asyncio.gather(operation, return_exceptions=True)
+                raise
+            except sqlite3.OperationalError as exc:
+                text = str(exc).lower()
+                if ("locked" not in text and "busy" not in text) or attempt == attempts - 1:
+                    raise
+                await asyncio.sleep(0.15 * (attempt + 1))
 
     def requeue_running(self):
         with self.connect() as db:
@@ -276,6 +287,7 @@ class Store:
         db = sqlite3.connect(self.path, timeout=20)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=20000")
         # FTS 触发器要用到它（连接级注册，成本可忽略）
         from .retrieval import index_grams
 
@@ -952,12 +964,30 @@ class Store:
         """
         if not getattr(self, "_fts_stale", False):
             return False
+        # 分批提交：一次 UPDATE 全表的写锁会持续很久，启动期间其它写入
+        # 会撞 SQLITE_BUSY/“database is locked”而把插件初始化搞失败。
+        batch = 200
         with self.connect() as db:
-            db.execute("UPDATE records SET search_body=''")
+            last = 0
+            while True:
+                rows = db.execute(
+                    "SELECT rowid FROM records WHERE rowid>? AND search_body<>'' "
+                    "ORDER BY rowid LIMIT ?",
+                    (last, batch),
+                ).fetchall()
+                if not rows:
+                    break
+                db.executemany(
+                    "UPDATE records SET search_body='' WHERE rowid=?",
+                    [(r["rowid"],) for r in rows],
+                )
+                db.commit()
+                last = rows[-1]["rowid"]
             db.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES ('search_index_scheme',?)",
                 (SEARCH_INDEX_SCHEME,),
             )
+            db.commit()
         self._fts_stale = False
         return True
 
