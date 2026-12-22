@@ -320,18 +320,44 @@ def split_ooc_sentences(text):
     return "".join(kept).strip(), removed
 
 
+# 压缩模型自己的「拒绝整理」元话语（不是助手失态，是摘要被写成了规则说明）。
+# 只用于存量摘要扫描；正常摘要不会出现这些整句说明。
+_META_REFUSAL = re.compile(
+    r"(?:按|根据|依照|按照)(?:规则|规定|要求|政策)[^。！？\n]{0,20}"
+    r"(?:不予|不能|无法|不)(?:记录|提取|整理|处理)"
+    r"|(?:未|没有|不)(?:提取|记录|整理)(?:任何|出)?(?:事实|内容|信息)"
+    r"|(?:不予|无法|不能|拒绝)(?:记录|提取|整理|处理)(?:此|该|这段|任何)?"
+    r"|(?:内容|消息|话题)[^。！？\n]{0,16}(?:不当|违规|敏感|不适合)"
+    r"|(?:涉及|含有|包含)[^。！？\n]{0,16}(?:不当|违规|未成年)[^。！？\n]{0,8}(?:内容|信息|相关)?"
+    r"|(?:无法|不能)(?:协助|提供|回答|满足)(?:此|该|这个)?(?:请求|要求|内容)?"
+)
+
+def is_meta_refusal_summary(text):
+    """True when an archive summary is a model's own refusal/meta note."""
+    return bool(_META_REFUSAL.search(str(text or "")))
+
 def classify_archive_summary(text):
     """Zero-model triage for an archive summary.
 
     Returns ``{"ooc": bool, "pure": bool, "clean": str, "removed": list}``.
     ``pure`` means removing OOC sentences leaves no real content.
     """
+    meta = is_meta_refusal_summary(text)
     clean, removed = split_ooc_sentences(text)
-    ooc = bool(removed) or is_ooc_refusal_text(text, assistant_context=True)
+    ooc = meta or bool(removed) or is_ooc_refusal_text(text, assistant_context=True)
     leftover = re.sub(r"[\s，。；;,.!?！？、\-—_]+", "", clean)
+    if meta:
+        return {
+            "ooc": True,
+            "pure": True,
+            "clean": "",
+            "removed": [str(text or "").strip()],
+            "meta_refusal": True,
+        }
     return {
         "ooc": ooc,
         "pure": bool(ooc and len(leftover) < 2),
         "clean": clean,
         "removed": removed,
+        "meta_refusal": False,
     }
