@@ -19,6 +19,7 @@ c = importlib.import_module("alife_hygiene_test.contracts")
 s = importlib.import_module("alife_hygiene_test.storage")
 e = importlib.import_module("alife_hygiene_test.engine")
 h = importlib.import_module("alife_hygiene_test.hygiene")
+m = importlib.import_module("alife_hygiene_test.mdecide")
 
 
 def run(coro):
@@ -221,6 +222,8 @@ class TestPrompt:
         assert "话题本身不是过滤条件" in c.OOC_FILTER_PROMPT
         assert "正常回答" in c.OOC_FILTER_PROMPT
         assert "不要拒绝整理" in c.OOC_FILTER_PROMPT
+        assert "不做道德评判" in c.OOC_FILTER_PROMPT
+        assert "不做道德评判" in e.COMMON_INSTRUCTION
         assert "未成年人" in c.OOC_FILTER_PROMPT
         assert "不是内容审核" in e.OOC_TASK_TAILS["compress"]
         assert "话题敏感不构成跳过理由" in e.OOC_TASK_TAILS["compress"]
@@ -242,6 +245,13 @@ class TestPrompt:
     def test_empty_prompt_falls_back_to_default(self):
         cfg = c.Settings(ooc_filter_prompt="   ")
         assert c.OOC_FILTER_PROMPT in e.build_instruction("audit", cfg)
+
+    def test_jev_has_no_moral_judgment_and_topic_skip_guard(self):
+        assert "不做道德评判" in m.IMPORTANCE_OPTIONS["无价值"]
+        assert "正常回答不因话题被降为无价值" in m.IMPORTANCE_OPTIONS["无价值"]
+        screen = m.build_compress_screen("k", "text", "assistant")["m_k"]
+        assert "不做道德评判" in screen["criteria"]["true"]
+        assert "话题不构成跳过理由" in screen["criteria"]["true"]
 
     def test_audit_tail_overrides_keep_rule(self):
         text = e.build_instruction("audit", c.Settings())
