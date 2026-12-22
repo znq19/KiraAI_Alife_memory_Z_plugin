@@ -85,13 +85,13 @@ MIGRATIONS = {
     10: [
         # v2.25.1：默认失态过滤提示词改为行为形态描述（去掉「安全对齐」因果判断）。
         # 仍等于旧默认的才升级；用户自己改过的一字不动。
-        ("ooc_filter_prompt", _OLD_OOC_FILTER_PROMPT, OOC_FILTER_PROMPT),
+        ("ooc_filter_prompt", _OLD_OOC_FILTER_PROMPT, _V25_OOC_FILTER_PROMPT),
     ],
     11: [
         # v2.29.0：失态过滤提示词明确「只过滤助手拒绝/推脱/收住/转话题/道歉的发言形态；
         # 话题本身不是过滤条件；正常回答必须照常写摘要、提取事实」。
         # 仍等于旧默认的才升级；用户自己改过的一字不动。
-        ("ooc_filter_prompt", _V25_OOC_FILTER_PROMPT, OOC_FILTER_PROMPT),
+        ("ooc_filter_prompt", _V25_OOC_FILTER_PROMPT, _V29_OOC_FILTER_PROMPT),
     ],
     12: [
         # v2.30.0：失态过滤提示词补「不做道德评判」；COMMON/JEV 同步补。
@@ -119,6 +119,7 @@ def migrate(config):
             if key in settings and settings[key] == previous:
                 settings[key] = current
                 changed.append(key)
+    changed = list(dict.fromkeys(changed))
     config["alife"] = settings
     meta["config_version"] = CURRENT_VERSION
     config["alife_meta"] = meta

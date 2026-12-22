@@ -38,3 +38,12 @@ def test_v12_prompt_and_common_have_no_moral_judgment():
     assert "不做道德评判" in prompt
     assert "话题本身不是过滤条件" in prompt
     assert mod.prompt_defaults()["ooc_filter_prompt"] == prompt
+
+
+def test_v9_old_default_chain_reaches_latest():
+    changed, out = mod.migrate({
+        "alife": {"ooc_filter_prompt": mod._OLD_OOC_FILTER_PROMPT},
+        "alife_meta": {"config_version": 9},
+    })
+    assert out["alife"]["ooc_filter_prompt"] == contracts.OOC_FILTER_PROMPT
+    assert out["alife_meta"]["config_version"] == mod.CURRENT_VERSION
