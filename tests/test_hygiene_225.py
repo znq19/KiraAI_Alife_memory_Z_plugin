@@ -19,6 +19,7 @@ c = importlib.import_module("alife_hygiene_test.contracts")
 s = importlib.import_module("alife_hygiene_test.storage")
 e = importlib.import_module("alife_hygiene_test.engine")
 h = importlib.import_module("alife_hygiene_test.hygiene")
+m = importlib.import_module("alife_hygiene_test.mdecide")
 
 
 def run(coro):
@@ -218,6 +219,15 @@ class TestPrompt:
         assert "安全对齐" not in c.OOC_FILTER_PROMPT
         assert "平台规则" not in c.OOC_FILTER_PROMPT
         assert "记录就是浪费" in c.OOC_FILTER_PROMPT
+        assert "话题本身不是过滤条件" in c.OOC_FILTER_PROMPT
+        assert "正常回答" in c.OOC_FILTER_PROMPT
+        assert "不要拒绝整理" in c.OOC_FILTER_PROMPT
+        assert "不做道德评判" in c.OOC_FILTER_PROMPT
+        assert "不做道德评判" in e.COMMON_INSTRUCTION
+        assert "未成年人" in c.OOC_FILTER_PROMPT
+        assert "不是内容审核" in e.OOC_TASK_TAILS["compress"]
+        assert "话题敏感不构成跳过理由" in e.OOC_TASK_TAILS["compress"]
+        assert "没有可提取内容时正常写简短摘要" not in e.OOC_TASK_TAILS["compress"]
 
     def test_every_purpose_gets_filter_and_tail(self):
         cfg = c.Settings()
@@ -235,6 +245,13 @@ class TestPrompt:
     def test_empty_prompt_falls_back_to_default(self):
         cfg = c.Settings(ooc_filter_prompt="   ")
         assert c.OOC_FILTER_PROMPT in e.build_instruction("audit", cfg)
+
+    def test_jev_has_no_moral_judgment_and_topic_skip_guard(self):
+        assert "不做道德评判" in m.IMPORTANCE_OPTIONS["无价值"]
+        assert "正常回答不因话题被降为无价值" in m.IMPORTANCE_OPTIONS["无价值"]
+        screen = m.build_compress_screen("k", "text", "assistant")["m_k"]
+        assert "不做道德评判" in screen["criteria"]["true"]
+        assert "话题不构成跳过理由" in screen["criteria"]["true"]
 
     def test_audit_tail_overrides_keep_rule(self):
         text = e.build_instruction("audit", c.Settings())
@@ -309,6 +326,33 @@ class TestIdentity(Base):
         fields = self.store.normalize_fact_fields()
         assert fields["facts"] == 1
         assert len(next(f for f in self.store.facts(self.sid) if f["content"] == "小明喜欢狗")["tags"]) <= 12
+
+class TestMetaRefusalSummary(Base):
+    def test_meta_refusal_summary_is_classified_pure_ooc(self):
+        text = "该条消息内容涉及未成年人的不当性相关内容，按规则不予记录，未提取任何事实。"
+        verdict = h.classify_archive_summary(text)
+        assert verdict["ooc"] is True and verdict["pure"] is True
+        assert verdict["meta_refusal"] is True
+        assert verdict["clean"] == ""
+
+    def test_normal_summary_not_meta_refusal(self):
+        assert not h.is_meta_refusal_summary("聊了猫。用户说今天很开心。")
+        assert not h.is_meta_refusal_summary("用户说不要记录这件事。")
+
+    def test_meta_refusal_archive_is_scanned_as_pure(self):
+        self.store.capture(self.sid, "a1", [
+            {"role": "user", "content": "聊了猫", "time": 1.0, "users": ["qq:u"]},
+            {"role": "assistant", "content": "好", "time": 2.0, "users": ["qq:u"], "speaker_id": "bot"},
+        ])
+        rows = [r for r in self.store.active(self.sid) if r["level"] == 0]
+        arch = self.store.compress(
+            self.sid, rows, 1,
+            {"summary": "该条消息内容涉及未成年人的不当性相关内容，按规则不予记录，未提取任何事实。", "facts": []},
+        )
+        report = self.store.ooc_cleanup(apply=False, detail=True)
+        item = next(x for x in report["items"] if x["id"] == arch)
+        assert item["kind"] == "archive" and item["tier"] == "pure"
+        assert report["archives"]["pure"] >= 1
 
 class TestTagCap(Base):
     def test_add_fact_identical_fingerprint_does_not_grow_tags(self):

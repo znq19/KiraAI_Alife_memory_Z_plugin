@@ -1913,17 +1913,18 @@ async def test_prewarm_hook_accepts_single_message_event(tmp_path):
         # 预热是后台任务：给它一点时间跑完
         # ★ 2026-09-23：5 秒（250×0.02）在全量跑、机器繁忙时会偶发超时
         #   ⇒ 放宽到 60 秒（该断言只关心"预热最终是否落到注入用的键上" ✓ 与耗时无关 ✓）
-        for _ in range(3000):
-            if plugin._memo:
-                break
-            await asyncio.sleep(0.02)
-        # 预热必须真的预热到「注入时用的那个键」，否则只是一次白算
-        assert (
+        want_key = (
             "context",
             event.session.sid,
             ("test:u",),
             plugin.settings.recall_scope,
-        ) in plugin._memo
+        )
+        for _ in range(3000):
+            if want_key in plugin._memo:
+                break
+            await asyncio.sleep(0.02)
+        # 预热必须真的预热到「注入时用的那个键」，否则只是一次白算
+        assert want_key in plugin._memo
         # 两种事件形态取到同一份用户 id（预热缓存键要对得上注入时的键）
         assert module.user_ids(event) == module.user_ids(make_event()) == ["test:u"]
     finally:
