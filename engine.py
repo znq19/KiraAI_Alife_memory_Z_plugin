@@ -3011,12 +3011,24 @@ class Engine:
             bool(manual),
         )
         if not candidates:
-            self._note_tidy(sid, (
-                "指定的永久记忆不在可整理集合里，本次跳过" if ids else
-                "已强制整理过（无视 %d 天冷却），但没有任何可整理的条目" % cfg.permanent_tidy_days if force else
-                "%d 条永久记忆都在 %d 天整理间隔内，本次跳过"
-                % (len(live), cfg.permanent_tidy_days)
-            ))
+            locked_n = sum(1 for row in live if row.get("locked"))
+            if ids:
+                note = "指定的永久记忆不在可整理集合里，本次跳过"
+            elif force:
+                note = "已强制整理过（无视 %d 天冷却），但没有任何可整理的条目" % cfg.permanent_tidy_days
+            elif locked_n >= len(live):
+                note = "%d 条永久记忆已锁定，跳过自动整理" % len(live)
+            elif locked_n:
+                note = (
+                    "%d 条永久记忆在 %d 天整理间隔内或已锁定，本次跳过"
+                    % (len(live), cfg.permanent_tidy_days)
+                )
+            else:
+                note = (
+                    "%d 条永久记忆都在 %d 天整理间隔内，本次跳过"
+                    % (len(live), cfg.permanent_tidy_days)
+                )
+            self._note_tidy(sid, note)
             return 0
         candidates = candidates[:wanted]
         aliases = {"p%d" % (i + 1): row["id"] for i, row in enumerate(candidates)}
@@ -3408,6 +3420,10 @@ class Engine:
                     or after["chars"] < before["chars"]
                 ):
                     self._maint_retry.pop(("tidy", job["sid"]), None)
+                if not applied and not after["over"] and job.get("automatic"):
+                    # 自动 tidy 空转（候选全锁定 / 全在冷却内等）⇒ 短暂冷却，
+                    # 避免定时器每隔 30 秒又排一次注定空转的任务刷日志 ✓
+                    self._hold_maintenance("tidy", job["sid"], cfg)
                 if applied or (auto_info and auto_info.get("attempts")):
                     # ★ 整理会**提炼出事实**（extract/split ✓）⇒ 这些新事实要照常参与去重合并 ✓
                     # 原来只 `add_facts` ✗ **没排合并** ⇒ 提炼出来的重复事实要等下一个触发点
@@ -3873,9 +3889,16 @@ class Engine:
                             break
                         if await self.enqueue("audit", sid, automatic=True):
                             self.audit_calls += 1
-            if cfg.permanent_tidy_enabled:
+            if cfg.permanent_tidy_enabled and now - getattr(
+                self, "_last_tidy_scan", 0.0
+            ) >= 30:
+                # 每 30 秒扫一次即可（原来每 1 秒对每个有永久记忆的会话查两次库；
+                # 且候选全被锁定时会每秒排一个注定空转的 tidy 任务 ✗）
+                self._last_tidy_scan = now
                 for sid in await self.store.call("sessions_with_permanents"):
                     live = await self.store.call("permanent_records", sid)
+                    if live and all(row.get("locked") for row in live):
+                        continue
                     heavy = len(live) > cfg.permanent_cap or sum(
                         len(row.get("summary") or "") for row in live
                     ) > cfg.permanent_budget_chars
