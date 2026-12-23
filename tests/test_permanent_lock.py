@@ -303,3 +303,28 @@ def test_all_locked_skips_tidy_enqueue(tmp_path):
     src = (ROOT / "main.py").read_text(encoding="utf-8")
     assert "_all_locked = bool(perms) and all(row.get(\"locked\") for row in perms)" in src
     assert "if cfg.permanent_tidy_enabled and not _all_locked:" in src
+
+
+def test_permanents_need_tidy_excludes_locked(tmp_path):
+    """锁定的永久记忆不该被当成"太久没整理"反复触发自动整理。"""
+    plugin = build_plugin(tmp_path)
+    now = time.time()
+    plugin.store.memorize(SID, "锁定的一条", ["qq:u"], now, now, locked=1)
+    assert plugin.store.permanents_need_tidy(SID, 14) is False
+    plugin.store.memorize(SID, "普通的一条", ["qq:u"], now, now, locked=0)
+    assert plugin.store.permanents_need_tidy(SID, 14) is True
+
+
+def test_all_locked_tidy_note_is_clear(tmp_path):
+    plugin = build_plugin(tmp_path)
+    add_permanent(plugin, summary="锁定的一条", locked=1)
+    applied = asyncio.run(plugin.engine.tidy_permanents(SID))
+    assert applied == 0
+    assert "已锁定" in plugin.engine.last_tidy_notes[SID]
+
+
+def test_scheduler_tidy_scan_throttled_and_skips_locked():
+    src = (ROOT / "engine.py").read_text(encoding="utf-8")
+    assert "_last_tidy_scan" in src
+    assert 'all(row.get("locked") for row in live)' in src
+    assert 'if not applied and not after["over"] and job.get("automatic")' in src

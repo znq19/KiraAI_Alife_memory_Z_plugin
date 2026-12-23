@@ -921,7 +921,7 @@ class Store:
         with self.connect() as db:
             row = db.execute(
                 "SELECT 1 FROM records WHERE sid IN (SELECT value FROM json_each(?))"
-                " AND level=100 AND deleted=0 AND active=1 AND cold=0"
+                " AND level=100 AND deleted=0 AND active=1 AND cold=0 AND locked=0"
                 " AND (tidy_at=0 OR tidy_at<?) LIMIT 1",
                 (dump(self.session_group_ids(sid) or [sid]), cutoff),
             ).fetchone()
